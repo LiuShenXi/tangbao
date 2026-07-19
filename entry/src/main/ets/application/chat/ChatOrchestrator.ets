@@ -1,0 +1,1157 @@
+import { reduceRequestState } from '../RequestStateReducer';
+import { Attachment, ChatMessage, ChatSession, NormalizedImage, ResponseStreamEvent, SearchAction, SearchSource, TokenUsage, ToolActivity } from '../../domain/chat/ChatEntities';
+import { deriveSessionTitle, selectRecentConversationTurns } from '../../domain/chat/ConversationPolicy';
+import { appError, AppError } from '../../domain/common/AppError';
+import { ModelKind, ModelSelection, ReasoningEffort, resolveModelSelection } from '../../domain/model/ModelProfile';
+import {
+  ChatRepositoryPort,
+  AttachmentRequestImagePort,
+  ChatRequestContract,
+  ChatRuntimeLifecyclePort,
+  ChatRuntimeSettings,
+  ChatRuntimeSettingsPort,
+  RequestCancellation,
+  ResponseStreamObserver,
+  ResponsesNetworkPort
+} from '../../domain/ports/ChatPorts';
+import { initialRequestState, RequestAction, RequestState } from '../../domain/request/RequestState';
+import { DraftCheckpointController } from '../../infrastructure/persistence/DraftCheckpointController';
+import { ComposerAttachmentDraftPort, FinalizedAttachmentDraft } from '../media/AttachmentDraftService';
+import { MediaAcquisitionResult } from '../media/MediaAcquisitionService';
+
+export const CHAT_UI_UPDATE_DELAY_MS: number = 50;
+
+export interface ChatClock {
+  now(): number;
+}
+
+export interface ChatIdGenerator {
+  next(): string;
+}
+
+export interface ScheduledChatUiUpdate {
+  cancel(): void;
+}
+
+/** Separate scheduler makes the 50 ms publishing contract deterministic. */
+export interface ChatUiScheduler {
+  schedule(delayMs: number, task: () => void): ScheduledChatUiUpdate;
+}
+
+export interface ChatViewState {
+  session?: ChatSession;
+  messages: Array<ChatMessage>;
+  request: RequestState;
+  /** Typed source records projected by message id for both live and reopened replies. */
+  messageSources: Array<SearchSource>;
+  selection?: ModelSelection;
+  /** True when older completed turns were deliberately omitted from this request. */
+  contextTruncated: boolean;
+}
+
+export interface ChatSendInput {
+  text: string;
+  sessionId?: string;
+  modelKind?: ModelKind;
+  effort?: ReasoningEffort;
+}
+
+export interface ChatSelectionInput {
+  modelKind: ModelKind;
+  /** Omitted only when switching model: its saved per-model effort is restored. */
+  effort?: ReasoningEffort;
+}
+
+/** Process-local composer state and request encoding stay outside ArkUI pages. */
+export interface ChatMediaComposer {
+  draft: ComposerAttachmentDraftPort;
+  imageEncoder: AttachmentRequestImagePort;
+}
+
+interface ActiveRun {
+  id: string;
+  ownerId: string;
+  baseUrl: string;
+  session: ChatSession;
+  user: ChatMessage;
+  assistant: ChatMessage;
+  selection: ModelSelection;
+  history: Array<ChatMessage>;
+  attachments: Array<Attachment>;
+  text: string;
+  sources: Array<SearchSource>;
+  activities: Array<ToolActivity>;
+  usage?: TokenUsage;
+  cancellation?: RequestCancellation;
+  webSearchEnabled: boolean;
+  searchFallbackUsed: boolean;
+  acceptingEvents: boolean;
+  finishing: boolean;
+}
+
+class ActiveRunObserver implements ResponseStreamObserver {
+  private readonly orchestrator: ChatOrchestrator;
+  private readonly run: ActiveRun;
+
+  constructor(orchestrator: ChatOrchestrator, run: ActiveRun) {
+    this.orchestrator = orchestrator;
+    this.run = run;
+  }
+
+  onEvent(event: ResponseStreamEvent): void {
+    this.orchestrator.acceptTransportEvent(this.run, event);
+  }
+}
+
+class SystemChatClock implements ChatClock {
+  now(): number {
+    return Date.now();
+  }
+}
+
+class SystemChatIdGenerator implements ChatIdGenerator {
+  private nextValue = 1;
+
+  next(): string {
+    const value = Date.now().toString(36) + '-' + this.nextValue.toString(36);
+    this.nextValue += 1;
+    return value;
+  }
+}
+
+class SystemScheduledChatUiUpdate implements ScheduledChatUiUpdate {
+  private readonly timerId: number;
+
+  constructor(timerId: number) {
+    this.timerId = timerId;
+  }
+
+  cancel(): void {
+    clearTimeout(this.timerId);
+  }
+}
+
+export class SystemChatUiScheduler implements ChatUiScheduler {
+  schedule(delayMs: number, task: () => void): ScheduledChatUiUpdate {
+    return new SystemScheduledChatUiUpdate(setTimeout(task, delayMs));
+  }
+}
+
+/**
+ * Owns the F3 text-chat lifecycle. It receives no vault or plaintext key: the
+ * transport reads credentials only at its native request boundary.
+ */
+export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
+  private readonly repository: ChatRepositoryPort;
+  private readonly network: ResponsesNetworkPort;
+  private readonly settings: ChatRuntimeSettingsPort;
+  private readonly checkpoints: DraftCheckpointController;
+  private readonly ids: ChatIdGenerator;
+  private readonly clock: ChatClock;
+  private readonly uiScheduler: ChatUiScheduler;
+  private readonly media: ChatMediaComposer | undefined;
+  /** Provider capability is process-local: it is never written to Preferences or RDB. */
+  private readonly searchUnavailableModels: Set<ModelKind> = new Set<ModelKind>();
+  private state: ChatViewState = emptyViewState();
+  private activeRun: ActiveRun | undefined = undefined;
+  private eventTail: Promise<void> = Promise.resolve();
+  private commandTail: Promise<void> = Promise.resolve();
+  private readonly subscribers: Map<number, (state: ChatViewState) => void> = new Map<number, (state: ChatViewState) => void>();
+  private nextSubscriberId = 1;
+  private pendingUiUpdate: ScheduledChatUiUpdate | undefined = undefined;
+  /** A pre-send session id lets the picker use controlled paths before first text send. */
+  private draftSessionId: string | undefined = undefined;
+
+  constructor(
+    repository: ChatRepositoryPort,
+    network: ResponsesNetworkPort,
+    settings: ChatRuntimeSettingsPort,
+    checkpoints: DraftCheckpointController,
+    media: ChatMediaComposer | undefined = undefined,
+    ids: ChatIdGenerator = new SystemChatIdGenerator(),
+    clock: ChatClock = new SystemChatClock(),
+    uiScheduler: ChatUiScheduler = new SystemChatUiScheduler()
+  ) {
+    this.repository = repository;
+    this.network = network;
+    this.settings = settings;
+    this.checkpoints = checkpoints;
+    this.media = media;
+    this.ids = ids;
+    this.clock = clock;
+    this.uiScheduler = uiScheduler;
+  }
+
+  subscribe(listener: (state: ChatViewState) => void): () => void {
+    const token = this.nextSubscriberId;
+    this.nextSubscriberId += 1;
+    this.subscribers.set(token, listener);
+    listener(this.snapshot());
+    return (): void => {
+      this.subscribers.delete(token);
+    };
+  }
+
+  getSnapshot(): ChatViewState {
+    return this.snapshot();
+  }
+
+  /** Returns only normalized thumbnail metadata; no picker URI or Data URL reaches the page. */
+  listDraftAttachments(): Array<NormalizedImage> {
+    return this.media === undefined ? [] : this.media.draft.list();
+  }
+
+  async addDraftPhotos(): Promise<MediaAcquisitionResult> {
+    return await this.enqueueCommand(async (): Promise<MediaAcquisitionResult> => {
+      if (this.activeRun !== undefined || !(await this.ensureComposerDraft())) {
+        return { kind: 'failed', attachments: [] };
+      }
+      return await this.media!.draft.addPhotos();
+    });
+  }
+
+  async addDraftCameraPhoto(): Promise<MediaAcquisitionResult> {
+    return await this.enqueueCommand(async (): Promise<MediaAcquisitionResult> => {
+      if (this.activeRun !== undefined || !(await this.ensureComposerDraft())) {
+        return { kind: 'failed', attachments: [] };
+      }
+      return await this.media!.draft.addCameraPhoto();
+    });
+  }
+
+  async removeDraftAttachment(attachmentId: string): Promise<boolean> {
+    return await this.enqueueCommand(async (): Promise<boolean> => {
+      if (this.activeRun !== undefined || this.media === undefined) {
+        return false;
+      }
+      return await this.media.draft.remove(attachmentId);
+    });
+  }
+
+  async openSession(sessionId: string): Promise<boolean> {
+    return await this.enqueueCommand(async (): Promise<boolean> => {
+      if (this.activeRun !== undefined) {
+        return false;
+      }
+      const loaded = await this.repository.getSession(sessionId);
+      if (loaded === undefined) {
+        return false;
+      }
+      const settings = await this.settings.load();
+      const selection = selectionFor(settings, loaded.modelKind, undefined);
+      if (selection === undefined) {
+        return false;
+      }
+      const messages = await this.repository.listMessages(sessionId);
+      await this.discardComposerDraft();
+      this.state = {
+        session: loaded,
+        messages: messages,
+        request: initialRequestState(),
+        messageSources: await this.repository.listSearchSources(messageIds(messages)),
+        selection: selection,
+        contextTruncated: false
+      };
+      this.publish(true);
+      return true;
+    });
+  }
+
+  async startNewSession(): Promise<void> {
+    await this.enqueueCommand(async (): Promise<void> => {
+      if (this.activeRun !== undefined) {
+        return;
+      }
+      const settings = await this.settings.load();
+      const selection = selectionFor(settings, settings.lastModelKind, undefined);
+      await this.discardComposerDraft();
+      this.state = {
+        messages: [],
+        request: initialRequestState(),
+        messageSources: [],
+        selection: selection,
+        contextTruncated: false
+      };
+      this.publish(true);
+    });
+  }
+
+  /** Drawer projection only; messages remain loaded through openSession. */
+  async listSessions(): Promise<Array<ChatSession>> {
+    return await this.enqueueCommand(async (): Promise<Array<ChatSession>> => {
+      const sessions = await this.repository.listSessions();
+      return sessions.slice().sort((left: ChatSession, right: ChatSession): number => right.updatedAt - left.updatedAt);
+    });
+  }
+
+  /** Renaming is idle-only so no stream can race its current session metadata. */
+  async renameSession(sessionId: string, title: string): Promise<boolean> {
+    return await this.enqueueCommand(async (): Promise<boolean> => {
+      if (this.activeRun !== undefined) {
+        return false;
+      }
+      const normalizedTitle = normalizeSessionTitle(title);
+      if (normalizedTitle === undefined) {
+        return false;
+      }
+      const session = await this.repository.getSession(sessionId);
+      if (session === undefined) {
+        return false;
+      }
+      const renamed: ChatSession = {
+        id: session.id,
+        title: normalizedTitle,
+        modelKind: session.modelKind,
+        createdAt: session.createdAt,
+        updatedAt: this.clock.now()
+      };
+      await this.repository.saveSession(renamed);
+      if (this.state.session !== undefined && this.state.session.id === sessionId) {
+        this.state = {
+          session: renamed,
+          messages: this.state.messages.slice(),
+          request: this.state.request,
+          messageSources: this.state.messageSources.slice(),
+          selection: this.state.selection,
+          contextTruncated: this.state.contextTruncated
+        };
+        this.publish(true);
+      }
+      return true;
+    });
+  }
+
+  async selectModel(input: ChatSelectionInput): Promise<boolean> {
+    return await this.enqueueCommand(async (): Promise<boolean> => {
+      const settings = await this.settings.load();
+      const selection = selectionFor(settings, input.modelKind, input.effort);
+      if (selection === undefined) {
+        return false;
+      }
+      await this.settings.saveSelection(selection);
+      this.state = {
+        // This is a next-request choice. Keep the session snapshot truthful
+        // until send() atomically persists a turn for the new model.
+        session: this.state.session,
+        messages: this.state.messages.slice(),
+        request: this.state.request,
+        messageSources: this.state.messageSources.slice(),
+        selection: selection,
+        contextTruncated: this.state.contextTruncated
+      };
+      this.publish(true);
+      return true;
+    });
+  }
+
+  async send(input: ChatSendInput): Promise<boolean> {
+    return await this.enqueueCommand(async (): Promise<boolean> => {
+      const hasDraftAttachments = this.hasDraftAttachments();
+      if (this.activeRun !== undefined || (input.text.trim().length === 0 && !hasDraftAttachments)) {
+        return false;
+      }
+      const settings = await this.settings.load();
+      const existing = input.sessionId === undefined
+        ? this.state.session
+        : await this.repository.getSession(input.sessionId);
+      if (input.sessionId !== undefined && existing === undefined) {
+        return false;
+      }
+      const requestedKind = input.modelKind === undefined
+        ? (this.state.selection === undefined ? (existing === undefined ? settings.lastModelKind : existing.modelKind) : this.state.selection.profile.kind)
+        : input.modelKind;
+      const selection = selectionFor(settings, requestedKind, input.effort === undefined ? this.state.selection?.effort : input.effort);
+      if (selection === undefined) {
+        return false;
+      }
+      await this.settings.saveSelection(selection);
+
+      const now = this.clock.now();
+      const newSessionId = this.draftSessionId === undefined ? this.ids.next() : this.draftSessionId;
+      const session = existing === undefined
+        ? newSession(newSessionId, input.text, selection.profile.kind, now)
+        : touchSession(existing, selection.profile.kind, now);
+      const persistedMessages = existing === undefined ? [] : await this.repository.listMessages(session.id);
+      const user = userMessage(this.ids.next(), session.id, input.text, now);
+      const assistant = streamingAssistant(this.ids.next(), session.id, selection, now);
+      const ownerId = this.ids.next();
+      const history = selectRecentConversationTurns(persistedMessages);
+      let finalized: FinalizedAttachmentDraft | undefined = undefined;
+      if (hasDraftAttachments) {
+        if (this.media === undefined || this.draftSessionId !== session.id) {
+          return false;
+        }
+        finalized = this.media.draft.finalize(user.id);
+      }
+      const attachments = finalized === undefined ? [] : finalized.attachments;
+      try {
+        await this.repository.createStreamingTurn(session, user, assistant, attachments, ownerId);
+      } catch (_) {
+        if (finalized !== undefined && this.media !== undefined) {
+          try {
+            await this.media.draft.restore(finalized);
+          } catch (_) {}
+        }
+        return false;
+      }
+      if (finalized !== undefined) {
+        this.draftSessionId = undefined;
+      }
+      const run = makeRun(
+        this.ids.next(), ownerId, settings.baseUrl, session, user, assistant, selection, history, attachments,
+        this.webSearchEnabledFor(selection.profile.kind)
+      );
+      if (!run.webSearchEnabled) {
+        this.markSearchUnavailable(run);
+      }
+      this.activeRun = run;
+      this.state = {
+        session: session,
+        messages: persistedMessages.concat([user, assistant]),
+        request: reduceRequestState(initialRequestState(), {
+          kind: 'start', requestId: run.id, searchUnavailable: !run.webSearchEnabled
+        }),
+        messageSources: this.state.messageSources.slice(),
+        selection: selection,
+        contextTruncated: history.length < persistedMessages.length
+      };
+      this.publish(true);
+      void this.beginNetwork(run);
+      return true;
+    });
+  }
+
+  /** Retry failed/cancelled/interrupted replies or regenerate a completed reply without new rows. */
+  async restartAssistant(assistantMessageId: string, selectionInput?: ChatSelectionInput): Promise<boolean> {
+    return await this.enqueueCommand(async (): Promise<boolean> => {
+      if (this.activeRun !== undefined || this.state.session === undefined) {
+        return false;
+      }
+      const assistantIndex = findAssistantIndex(this.state.messages, assistantMessageId);
+      if (assistantIndex < 0) {
+        return false;
+      }
+      const previousAssistant = this.state.messages[assistantIndex];
+      if (!canRestartMessage(previousAssistant)) {
+        return false;
+      }
+      const previousUser = previousUserFor(this.state.messages, assistantIndex, previousAssistant.sessionId);
+      if (previousUser === undefined) {
+        return false;
+      }
+      const settings = await this.settings.load();
+      const selection = selectionFor(
+        settings,
+        selectionInput === undefined ? (this.state.selection?.profile.kind ?? this.state.session.modelKind) : selectionInput.modelKind,
+        selectionInput === undefined ? this.state.selection?.effort : selectionInput.effort
+      );
+      if (selection === undefined) {
+        return false;
+      }
+      await this.settings.saveSelection(selection);
+      const now = this.clock.now();
+      const session = touchSession(this.state.session, selection.profile.kind, now);
+      const assistant = streamingAssistant(previousAssistant.id, session.id, selection, now);
+      const ownerId = this.ids.next();
+      const history = selectRecentConversationTurns(excludingTurn(this.state.messages, previousUser.id, previousAssistant.id));
+      if (!await this.repository.restartAssistantTurn(session, previousUser, assistant, ownerId)) {
+        return false;
+      }
+      const run = makeRun(
+        this.ids.next(), ownerId, settings.baseUrl, session, previousUser, assistant, selection, history,
+        await this.repository.listAttachments(previousUser.id),
+        this.webSearchEnabledFor(selection.profile.kind)
+      );
+      if (!run.webSearchEnabled) {
+        this.markSearchUnavailable(run);
+      }
+      this.activeRun = run;
+      const messages = replaceMessage(this.state.messages, assistant);
+      this.state = {
+        session: session,
+        messages: messages,
+        request: reduceRequestState(this.state.request, {
+          kind: 'retry', requestId: run.id, searchUnavailable: !run.webSearchEnabled
+        }),
+        messageSources: withoutSourcesForMessage(this.state.messageSources, assistant.id),
+        selection: selection,
+        contextTruncated: history.length < excludingTurn(this.state.messages, previousUser.id, previousAssistant.id).length
+      };
+      this.publish(true);
+      void this.beginNetwork(run);
+      return true;
+    });
+  }
+
+  async stop(): Promise<boolean> {
+    return await this.enqueueCommand(async (): Promise<boolean> => {
+      const run = this.activeRun;
+      if (run === undefined) {
+        return false;
+      }
+      await this.finishRun(run, 'cancelled', undefined, true);
+      return true;
+    });
+  }
+
+  /** Delete is explicitly idle-only; active streams must be stopped first. */
+  async deleteSession(sessionId: string): Promise<boolean> {
+    return await this.enqueueCommand(async (): Promise<boolean> => {
+      if (this.activeRun !== undefined) {
+        return false;
+      }
+      await this.repository.deleteSession(sessionId);
+      if (this.state.session !== undefined && this.state.session.id === sessionId) {
+        await this.discardComposerDraft();
+        this.state = emptyViewState();
+        this.publish(true);
+      }
+      return true;
+    });
+  }
+
+  async clearAllChats(): Promise<void> {
+    await this.enqueueCommand(async (): Promise<void> => {
+      if (this.activeRun !== undefined) {
+        this.invalidateRun(this.activeRun);
+      }
+      await this.discardComposerDraft();
+      await this.repository.clearSessions();
+      this.state = emptyViewState();
+      this.publish(true);
+    });
+  }
+
+  async onBackground(): Promise<void> {
+    await this.enqueueCommand(async (): Promise<void> => {
+      const run = this.activeRun;
+      if (run === undefined) {
+        return;
+      }
+      await this.finishRun(
+        run,
+        'interrupted',
+        appError('interrupted', 'The response was interrupted when the app left the foreground.', true, 'background'),
+        false
+      );
+    });
+  }
+
+  private async beginNetwork(run: ActiveRun): Promise<void> {
+    try {
+      const cancellation = await this.network.stream(await this.networkRequest(run), new ActiveRunObserver(this, run));
+      run.cancellation = cancellation;
+      if (this.activeRun !== run || !run.acceptingEvents) {
+        cancellation.cancel();
+      }
+    } catch (_) {
+      this.acceptTransportEvent(run, {
+        kind: 'failed',
+        error: run.attachments.length > 0
+          ? appError('invalidRequest', 'One attached image is no longer available. Remove it and choose it again.', false, 'image_unavailable')
+          : appError('networkUnavailable', 'The connection could not be started. Please retry.', true, 'stream_start_failed')
+      });
+    }
+  }
+
+  private async networkRequest(run: ActiveRun): Promise<ChatRequestContract> {
+    const currentImages = run.attachments.length === 0
+      ? []
+      : await this.requireMedia().imageEncoder.encode(run.attachments);
+    return {
+      baseUrl: run.baseUrl,
+      selection: run.selection,
+      history: run.history,
+      currentMessage: run.user,
+      currentImages: currentImages,
+      assistantMessageId: run.assistant.id,
+      webSearchEnabled: run.webSearchEnabled
+    };
+  }
+
+  /** Transport-only entry point; page code subscribes to ChatViewState instead. */
+  acceptTransportEvent(run: ActiveRun, event: ResponseStreamEvent): void {
+    this.eventTail = this.eventTail.then(async (): Promise<void> => {
+      if (this.activeRun !== run || !run.acceptingEvents || run.finishing) {
+        return;
+      }
+      await this.applyEvent(run, event);
+    }).catch((): void => {
+      // The following event remains eligible. Terminal paths use sanitized
+      // persistence state rather than surfacing adapter exception strings.
+    });
+  }
+
+  private async applyEvent(run: ActiveRun, event: ResponseStreamEvent): Promise<void> {
+    switch (event.kind) {
+      case 'started':
+      case 'reasoningStarted':
+        this.dispatch(run, { kind: 'reasoningStarted', requestId: run.id });
+        return;
+      case 'textDelta':
+        if (event.delta !== undefined) {
+          this.dispatch(run, { kind: 'textDelta', requestId: run.id, delta: event.delta });
+          run.text = this.state.request.text;
+          run.assistant = withAssistantContent(run.assistant, run.text, 'streaming', run.usage, this.clock.now());
+          this.replaceAssistantInState(run.assistant);
+          this.checkpoints.update(run.assistant.id, run.ownerId, run.text, run.assistant.updatedAt);
+        }
+        return;
+      case 'searchStarted':
+        this.dispatch(run, { kind: 'searchStarted', requestId: run.id });
+        this.startSearchActivity(run, event.searchAction, event.query);
+        return;
+      case 'searchSources':
+        if (event.sources !== undefined) {
+          this.dispatch(run, { kind: 'searchSources', requestId: run.id, sources: event.sources });
+          run.sources = event.sources.slice();
+          this.replaceMessageSources(run.assistant.id, run.sources);
+          this.completeSearchActivity(run, event.sources.length);
+        }
+        return;
+      case 'usage':
+        if (event.usage !== undefined) {
+          this.dispatch(run, { kind: 'usageReceived', requestId: run.id, usage: event.usage });
+          run.usage = event.usage;
+          run.assistant = withAssistantContent(run.assistant, run.text, 'streaming', run.usage, this.clock.now());
+          this.replaceAssistantInState(run.assistant);
+        }
+        return;
+      case 'completed':
+        this.dispatch(run, { kind: 'completed', requestId: run.id });
+        await this.finishRun(run, 'completed', undefined, true);
+        return;
+      case 'cancelled':
+        this.dispatch(run, { kind: 'cancelled', requestId: run.id });
+        await this.finishRun(run, 'cancelled', undefined, true);
+        return;
+      case 'failed':
+        if (event.error !== undefined && event.error.kind === 'interrupted') {
+          this.dispatch(run, { kind: 'interrupted', requestId: run.id, error: event.error });
+          await this.finishRun(run, 'interrupted', event.error, true);
+        } else {
+          const error = event.error === undefined
+            ? appError('unknown', 'The response could not be completed.', true, 'stream_failed')
+            : event.error;
+          if (this.shouldRetryWithoutSearch(run, error)) {
+            await this.retryWithoutSearch(run);
+            return;
+          }
+          this.dispatch(run, { kind: 'failed', requestId: run.id, error: error });
+          await this.finishRun(run, 'failed', error, true);
+        }
+        return;
+      default:
+        return;
+    }
+  }
+
+  private dispatch(run: ActiveRun, action: RequestAction): void {
+    if (this.activeRun !== run || !run.acceptingEvents) {
+      return;
+    }
+    this.state = {
+      session: this.state.session,
+      messages: this.state.messages.slice(),
+      request: reduceRequestState(this.state.request, action),
+      messageSources: this.state.messageSources.slice(),
+      selection: this.state.selection,
+      contextTruncated: this.state.contextTruncated
+    };
+    this.publish(false);
+  }
+
+  private startSearchActivity(run: ActiveRun, action?: SearchAction, query?: string): void {
+    if (run.activities.length === 0) {
+      run.activities.push({
+        id: this.ids.next(),
+        messageId: run.assistant.id,
+        kind: 'webSearch',
+        displayText: '正在搜索网络',
+        status: 'started',
+        createdAt: this.clock.now()
+      });
+    }
+    if (action !== undefined && action !== 'search' && run.activities.length > 0) {
+      const activity = run.activities[0];
+      run.activities[0] = {
+        id: activity.id,
+        messageId: activity.messageId,
+        kind: activity.kind,
+        displayText: searchActionSummary(action),
+        status: 'started',
+        createdAt: activity.createdAt
+      };
+    }
+    if (query !== undefined && query.length > 0 && run.activities.length > 0) {
+      const activity = run.activities[0];
+      run.activities[0] = {
+        id: activity.id,
+        messageId: activity.messageId,
+        kind: activity.kind,
+        displayText: searchActionSummary(action === undefined ? 'search' : action) + '：' + query,
+        status: 'started',
+        createdAt: activity.createdAt
+      };
+    }
+  }
+
+  private completeSearchActivity(run: ActiveRun, sourceCount: number): void {
+    this.startSearchActivity(run);
+    const activity = run.activities[0];
+    run.activities[0] = {
+      id: activity.id,
+      messageId: activity.messageId,
+      kind: activity.kind,
+      displayText: sourceCount > 0 ? '已找到 ' + sourceCount.toString() + ' 个来源' : '已完成网络搜索',
+      status: 'completed',
+      createdAt: activity.createdAt
+    };
+  }
+
+  private markSearchUnavailable(run: ActiveRun): void {
+    if (run.activities.length === 0) {
+      run.activities.push({
+        id: this.ids.next(),
+        messageId: run.assistant.id,
+        kind: 'webSearch',
+        displayText: '联网搜索暂不可用，本次回答未使用联网信息',
+        status: 'failed',
+        createdAt: this.clock.now()
+      });
+      return;
+    }
+    const activity = run.activities[0];
+    run.activities[0] = {
+      id: activity.id,
+      messageId: activity.messageId,
+      kind: activity.kind,
+      displayText: '联网搜索暂不可用，本次回答未使用联网信息',
+      status: 'failed',
+      createdAt: activity.createdAt
+    };
+  }
+
+  private shouldRetryWithoutSearch(run: ActiveRun, error: AppError): boolean {
+    return run.webSearchEnabled && !run.searchFallbackUsed && error.kind === 'searchUnsupported';
+  }
+
+  private async retryWithoutSearch(run: ActiveRun): Promise<void> {
+    run.searchFallbackUsed = true;
+    run.webSearchEnabled = false;
+    this.searchUnavailableModels.add(run.selection.profile.kind);
+    if (run.cancellation !== undefined) {
+      run.cancellation.cancel();
+      run.cancellation = undefined;
+    }
+    this.checkpoints.cancel(run.assistant.id);
+    run.text = '';
+    run.sources = [];
+    run.usage = undefined;
+    run.assistant = withAssistantContent(run.assistant, '', 'streaming', undefined, this.clock.now());
+    this.markSearchUnavailable(run);
+    this.dispatch(run, { kind: 'searchFallback', requestId: run.id });
+    this.replaceMessageSources(run.assistant.id, []);
+    this.replaceAssistantInState(run.assistant);
+    await this.beginNetwork(run);
+  }
+
+  private webSearchEnabledFor(kind: ModelKind): boolean {
+    return !this.searchUnavailableModels.has(kind);
+  }
+
+  private async finishRun(
+    run: ActiveRun,
+    status: 'completed' | 'failed' | 'cancelled' | 'interrupted',
+    error: AppError | undefined,
+    flushCheckpoint: boolean
+  ): Promise<void> {
+    if (run.finishing) {
+      return;
+    }
+    this.state = {
+      session: this.state.session,
+      messages: this.state.messages.slice(),
+      request: reduceRequestState(this.state.request, terminalAction(run.id, status, error)),
+      messageSources: this.state.messageSources.slice(),
+      selection: this.state.selection,
+      contextTruncated: this.state.contextTruncated
+    };
+    run.finishing = true;
+    run.acceptingEvents = false;
+    if (this.activeRun === run) {
+      this.activeRun = undefined;
+    }
+    if (run.cancellation !== undefined) {
+      run.cancellation.cancel();
+    }
+    if (flushCheckpoint) {
+      try {
+        await this.checkpoints.flush(run.assistant.id, run.ownerId, run.text, this.clock.now());
+      } catch (_) {
+        // The guarded final write below still records a terminal outcome.
+      }
+    } else {
+      this.checkpoints.cancel(run.assistant.id);
+    }
+    if (status === 'completed' && run.webSearchEnabled && run.activities.length > 0) {
+      this.completeSearchActivity(run, run.sources.length);
+    }
+    run.assistant = withAssistantContent(run.assistant, run.text, status, run.usage, this.clock.now());
+    this.replaceAssistantInState(run.assistant);
+    this.publish(true);
+    try {
+      await this.repository.finalizeAssistant(run.assistant, run.sources, run.activities, run.ownerId);
+    } catch (_) {
+      // Runtime state stays terminal and recoverable. Native persistence errors
+      // are deliberately not copied into the view projection.
+    }
+  }
+
+  private invalidateRun(run: ActiveRun): void {
+    run.acceptingEvents = false;
+    run.finishing = true;
+    if (this.activeRun === run) {
+      this.activeRun = undefined;
+    }
+    if (run.cancellation !== undefined) {
+      run.cancellation.cancel();
+    }
+    this.checkpoints.cancel(run.assistant.id);
+  }
+
+  private replaceAssistantInState(assistant: ChatMessage): void {
+    this.state = {
+      session: this.state.session,
+      messages: replaceMessage(this.state.messages, assistant),
+      request: this.state.request,
+      messageSources: this.state.messageSources.slice(),
+      selection: this.state.selection,
+      contextTruncated: this.state.contextTruncated
+    };
+    this.publish(false);
+  }
+
+  private publish(immediate: boolean): void {
+    if (immediate) {
+      if (this.pendingUiUpdate !== undefined) {
+        this.pendingUiUpdate.cancel();
+        this.pendingUiUpdate = undefined;
+      }
+      this.notifySubscribers();
+      return;
+    }
+    if (this.pendingUiUpdate !== undefined) {
+      return;
+    }
+    this.pendingUiUpdate = this.uiScheduler.schedule(CHAT_UI_UPDATE_DELAY_MS, (): void => {
+      this.pendingUiUpdate = undefined;
+      this.notifySubscribers();
+    });
+  }
+
+  private notifySubscribers(): void {
+    const snapshot = this.snapshot();
+    for (const listener of this.subscribers.values()) {
+      try {
+        listener(snapshot);
+      } catch (_) {}
+    }
+  }
+
+  private snapshot(): ChatViewState {
+    return {
+      session: this.state.session,
+      messages: this.state.messages.slice(),
+      request: {
+        phase: this.state.request.phase,
+        requestId: this.state.request.requestId,
+        retryOf: this.state.request.retryOf,
+        text: this.state.request.text,
+        sources: this.state.request.sources.slice(),
+        searchUnavailable: this.state.request.searchUnavailable,
+        usage: this.state.request.usage,
+        error: this.state.request.error
+      },
+      messageSources: this.state.messageSources.slice(),
+      selection: this.state.selection,
+      contextTruncated: this.state.contextTruncated
+    };
+  }
+
+  private async enqueueCommand<T>(operation: () => Promise<T>): Promise<T> {
+    let resolveResult: (value: T) => void = () => {};
+    let rejectResult: (reason?: Object) => void = () => {};
+    const result = new Promise<T>((resolve: (value: T) => void, reject: (reason?: Object) => void): void => {
+      resolveResult = resolve;
+      rejectResult = reject;
+    });
+    this.commandTail = this.commandTail.then(async (): Promise<void> => {
+      try {
+        resolveResult(await operation());
+      } catch (error) {
+        rejectResult(error);
+      }
+    }).catch((): void => {});
+    return await result;
+  }
+
+  private hasDraftAttachments(): boolean {
+    return this.media !== undefined && this.media.draft.list().length > 0;
+  }
+
+  private async ensureComposerDraft(): Promise<boolean> {
+    if (this.media === undefined) {
+      return false;
+    }
+    const sessionId = this.state.session?.id ?? this.draftSessionId ?? this.ids.next();
+    if (this.draftSessionId === sessionId) {
+      return true;
+    }
+    await this.discardComposerDraft();
+    await this.media.draft.begin(sessionId);
+    this.draftSessionId = sessionId;
+    return true;
+  }
+
+  private async discardComposerDraft(): Promise<void> {
+    if (this.media === undefined) {
+      this.draftSessionId = undefined;
+      return;
+    }
+    try {
+      await this.media.draft.discard();
+    } finally {
+      this.draftSessionId = undefined;
+    }
+  }
+
+  private requireMedia(): ChatMediaComposer {
+    if (this.media === undefined) {
+      throw new Error('media composer is unavailable');
+    }
+    return this.media;
+  }
+
+  private replaceMessageSources(messageId: string, sources: Array<SearchSource>): void {
+    this.state = {
+      session: this.state.session,
+      messages: this.state.messages.slice(),
+      request: this.state.request,
+      messageSources: sourcesForMessageReplacement(this.state.messageSources, messageId, sources),
+      selection: this.state.selection,
+      contextTruncated: this.state.contextTruncated
+    };
+    this.publish(false);
+  }
+}
+
+function emptyViewState(): ChatViewState {
+  return { messages: [], request: initialRequestState(), messageSources: [], contextTruncated: false };
+}
+
+function selectionFor(settings: ChatRuntimeSettings, kind: ModelKind, effort: ReasoningEffort | undefined): ModelSelection | undefined {
+  const selectedEffort = effort === undefined ? (kind === 'terra' ? settings.terraEffort : settings.solEffort) : effort;
+  return resolveModelSelection(settings.profiles, kind, selectedEffort);
+}
+
+function newSession(id: string, text: string, modelKind: ModelKind, now: number): ChatSession {
+  return { id: id, title: deriveSessionTitle(text), modelKind: modelKind, createdAt: now, updatedAt: now };
+}
+
+function touchSession(session: ChatSession, modelKind: ModelKind, now: number): ChatSession {
+  return { id: session.id, title: session.title, modelKind: modelKind, createdAt: session.createdAt, updatedAt: now };
+}
+
+function userMessage(id: string, sessionId: string, text: string, now: number): ChatMessage {
+  return { id: id, sessionId: sessionId, role: 'user', text: text, status: 'completed', createdAt: now, updatedAt: now };
+}
+
+function streamingAssistant(id: string, sessionId: string, selection: ModelSelection, now: number): ChatMessage {
+  return {
+    id: id,
+    sessionId: sessionId,
+    role: 'assistant',
+    text: '',
+    status: 'streaming',
+    modelKind: selection.profile.kind,
+    modelId: selection.profile.modelId,
+    reasoningEffort: selection.effort,
+    createdAt: now,
+    updatedAt: now
+  };
+}
+
+function searchActionSummary(action: SearchAction): string {
+  if (action === 'openPage') {
+    return '正在打开搜索来源';
+  }
+  if (action === 'findPage') {
+    return '正在查找页面内容';
+  }
+  return '正在搜索网络';
+}
+
+function makeRun(
+  id: string,
+  ownerId: string,
+  baseUrl: string,
+  session: ChatSession,
+  user: ChatMessage,
+  assistant: ChatMessage,
+  selection: ModelSelection,
+  history: Array<ChatMessage>,
+  attachments: Array<Attachment>,
+  webSearchEnabled: boolean
+): ActiveRun {
+  return {
+    id: id,
+    ownerId: ownerId,
+    baseUrl: baseUrl,
+    session: session,
+    user: user,
+    assistant: assistant,
+    selection: selection,
+    history: history,
+    attachments: attachments.slice(),
+    text: '',
+    sources: [],
+    activities: [],
+    webSearchEnabled: webSearchEnabled,
+    searchFallbackUsed: false,
+    acceptingEvents: true,
+    finishing: false
+  };
+}
+
+function messageIds(messages: Array<ChatMessage>): Array<string> {
+  const result: Array<string> = [];
+  for (let index = 0; index < messages.length; index += 1) {
+    result.push(messages[index].id);
+  }
+  return result;
+}
+
+function withoutSourcesForMessage(sources: Array<SearchSource>, messageId: string): Array<SearchSource> {
+  return sourcesForMessageReplacement(sources, messageId, []);
+}
+
+function sourcesForMessageReplacement(
+  existing: Array<SearchSource>,
+  messageId: string,
+  replacement: Array<SearchSource>
+): Array<SearchSource> {
+  const result: Array<SearchSource> = [];
+  for (let index = 0; index < existing.length; index += 1) {
+    if (existing[index].messageId !== messageId) {
+      result.push(existing[index]);
+    }
+  }
+  for (let index = 0; index < replacement.length; index += 1) {
+    if (replacement[index].messageId === messageId) {
+      result.push(replacement[index]);
+    }
+  }
+  return result;
+}
+
+function withAssistantContent(
+  assistant: ChatMessage,
+  text: string,
+  status: 'streaming' | 'completed' | 'failed' | 'cancelled' | 'interrupted',
+  usage: TokenUsage | undefined,
+  updatedAt: number
+): ChatMessage {
+  return {
+    id: assistant.id,
+    sessionId: assistant.sessionId,
+    role: 'assistant',
+    text: text,
+    status: status,
+    modelKind: assistant.modelKind,
+    modelId: assistant.modelId,
+    reasoningEffort: assistant.reasoningEffort,
+    inputTokens: usage?.inputTokens,
+    outputTokens: usage?.outputTokens,
+    totalTokens: usage?.totalTokens,
+    createdAt: assistant.createdAt,
+    updatedAt: updatedAt
+  };
+}
+
+function replaceMessage(messages: Array<ChatMessage>, replacement: ChatMessage): Array<ChatMessage> {
+  const result: Array<ChatMessage> = [];
+  for (let index = 0; index < messages.length; index += 1) {
+    result.push(messages[index].id === replacement.id ? replacement : messages[index]);
+  }
+  return result;
+}
+
+function findAssistantIndex(messages: Array<ChatMessage>, id: string): number {
+  for (let index = 0; index < messages.length; index += 1) {
+    if (messages[index].id === id && messages[index].role === 'assistant') {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function previousUserFor(messages: Array<ChatMessage>, assistantIndex: number, sessionId: string): ChatMessage | undefined {
+  for (let index = assistantIndex - 1; index >= 0; index -= 1) {
+    const candidate = messages[index];
+    if (candidate.sessionId === sessionId && candidate.role === 'user' && candidate.status === 'completed') {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function canRestartMessage(message: ChatMessage): boolean {
+  return message.status === 'failed' || message.status === 'cancelled' || message.status === 'interrupted' || message.status === 'completed';
+}
+
+function normalizeSessionTitle(value: string): string | undefined {
+  const title = value.trim();
+  if (title.length === 0 || title.length > 80) {
+    return undefined;
+  }
+  for (let index = 0; index < title.length; index += 1) {
+    const code = title.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) {
+      return undefined;
+    }
+  }
+  return title;
+}
+
+function excludingTurn(messages: Array<ChatMessage>, userId: string, assistantId: string): Array<ChatMessage> {
+  const result: Array<ChatMessage> = [];
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message.id !== userId && message.id !== assistantId) {
+      result.push(message);
+    }
+  }
+  return result;
+}
+
+function terminalAction(
+  requestId: string,
+  status: 'completed' | 'failed' | 'cancelled' | 'interrupted',
+  error: AppError | undefined
+): RequestAction {
+  if (status === 'completed') {
+    return { kind: 'completed', requestId: requestId };
+  }
+  if (status === 'cancelled') {
+    return { kind: 'cancelled', requestId: requestId };
+  }
+  if (status === 'interrupted') {
+    return { kind: 'interrupted', requestId: requestId, error: error };
+  }
+  return {
+    kind: 'failed',
+    requestId: requestId,
+    error: error === undefined ? appError('unknown', 'The response could not be completed.', true, 'stream_failed') : error
+  };
+}

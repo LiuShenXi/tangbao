@@ -1,0 +1,6 @@
+{"file":".trellis/spec/frontend/index.md","reason":"Audit ArkUI structure, component boundaries, state ownership, accessibility, and type safety against the project frontend spec surface."}
+{"file":".trellis/spec/backend/index.md","reason":"Audit database, errors, logging, and service boundaries against the project backend spec surface."}
+{"file":".trellis/spec/guides/cross-layer-thinking-guide.md","reason":"Verify external payloads are decoded once and survive API-to-state-to-database-to-UI round trips without duplicated casts."}
+{"file":".trellis/spec/guides/code-reuse-thinking-guide.md","reason":"Detect duplicate constants, payload parsing, state transitions, helpers, and mirrored open-source adaptations."}
+{"file":".trellis/tasks/07-19-harmony-ai-chatbot/research/reuse-and-platform-baseline.md","reason":"Verify dependency versions, API 23/24 compatibility, license notices, and the rule against inheriting the full Cube Chat architecture."}
+{"file":".trellis/tasks/07-19-harmony-ai-chatbot/research/api-capability-probe.md","reason":"Check implementation and tests against verified Responses completion, effort, image, search, and background compatibility behavior."}

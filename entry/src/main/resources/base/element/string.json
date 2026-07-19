@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Tangbao phone application"
+    },
+    {
+      "name": "entry_ability_desc",
+      "value": "Tangbao main ability"
+    },
+    {
+      "name": "entry_ability_label",
+      "value": "糖包"
+    }
+  ]
+}

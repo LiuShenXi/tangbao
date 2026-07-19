@@ -1,0 +1,6 @@
+{
+  "layered-image": {
+    "background": "$media:tangbao_icon_background",
+    "foreground": "$media:tangbao_icon_foreground"
+  }
+}

@@ -1,0 +1,61 @@
+import { listChangeFor, ChatListChange } from '../../application/chat/ChatUiContracts';
+import { ChatMessage } from '../../domain/chat/ChatEntities';
+
+/**
+ * LazyForEach data source with message IDs as the only identity. During a
+ * stream the orchestrator replaces just the last assistant record, so this
+ * emits one onDataChange rather than reloading a long conversation.
+ */
+export class ChatMessageDataSource implements IDataSource {
+  private messages: Array<ChatMessage> = [];
+  private readonly listeners: Array<DataChangeListener> = [];
+
+  totalCount(): number {
+    return this.messages.length;
+  }
+
+  getData(index: number): ChatMessage {
+    return this.messages[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) < 0) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const index = this.listeners.indexOf(listener);
+    if (index >= 0) {
+      this.listeners.splice(index, 1);
+    }
+  }
+
+  stableId(message: ChatMessage): string {
+    return message.id;
+  }
+
+  snapshot(): Array<ChatMessage> {
+    return this.messages.slice();
+  }
+
+  sync(nextMessages: Array<ChatMessage>): ChatListChange {
+    const change = listChangeFor(this.messages, nextMessages);
+    this.messages = nextMessages.slice();
+    this.notify(change);
+    return change;
+  }
+
+  private notify(change: ChatListChange): void {
+    for (let index = 0; index < this.listeners.length; index += 1) {
+      const listener = this.listeners[index];
+      if (change.kind === 'last' && change.index !== undefined) {
+        listener.onDataChange(change.index);
+      } else if (change.kind === 'append' && change.index !== undefined) {
+        listener.onDataAdd(change.index);
+      } else if (change.kind === 'reload') {
+        listener.onDataReloaded();
+      }
+    }
+  }
+}

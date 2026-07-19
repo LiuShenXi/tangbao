@@ -1,0 +1,6 @@
+{"file":".trellis/spec/frontend/index.md","reason":"Discover the project frontend guideline surface before implementing ArkUI pages, components, state, and type-safe UI contracts."}
+{"file":".trellis/spec/backend/index.md","reason":"Discover persistence, error-handling, logging, and service guideline surfaces for the local RDB and Responses infrastructure."}
+{"file":".trellis/spec/guides/cross-layer-thinking-guide.md","reason":"The feature spans API decoding, application state, persistence, and UI; keep one typed owner for each payload and transition contract."}
+{"file":".trellis/spec/guides/code-reuse-thinking-guide.md","reason":"Search before adding helpers and keep shared constants, decoders, reducers, and open-source adaptations single-sourced."}
+{"file":".trellis/tasks/07-19-harmony-ai-chatbot/research/reuse-and-platform-baseline.md","reason":"Follow the approved HarmonyOS API baseline, dependency choices, Cube Chat reuse boundaries, and license constraints."}
+{"file":".trellis/tasks/07-19-harmony-ai-chatbot/research/api-capability-probe.md","reason":"Implement against the observed Sol/Terra Responses event shapes, image constraints, search behavior, and unsupported retrieve endpoint."}

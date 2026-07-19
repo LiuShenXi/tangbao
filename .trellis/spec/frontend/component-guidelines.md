@@ -1,0 +1,92 @@
+# ArkUI Component Guidelines
+
+Components are declared `@Component` structs with typed `@Prop`, `@Link`, and `@BuilderParam` contracts. Keep a page as the composition root, use components for a focused visual responsibility, and put reusable visual policy in an application projection rather than duplicate it in builders.
+
+## Scenario: Chat Surface, Composer, Markdown, and Sources
+
+### 1. Scope / Trigger
+
+Apply when changing `ChatPage`, its composer/session drawer, a message renderer, citations, or the streaming list. The user-visible chat surface spans typed application state, local media drafts, safe link opening, and a long-lived ArkUI list.
+
+### 2. Signatures
+
+```ts
+@Component
+export struct ChatPage {
+  @State draft: string = '';
+  @State draftAttachments: Array<NormalizedImage> = [];
+  private stopSubscription: (() => void) | undefined = undefined;
+}
+
+@Component
+export struct MarkdownMessage {
+  @Prop message: ChatMessage;
+  @BuilderParam onOpenLink: (url: string) => void;
+  @BuilderParam onRestart: (messageId: string) => void;
+}
+
+@Component
+export struct SearchSources {
+  @Prop sources: Array<SearchSource> = [];
+  @BuilderParam onOpenSource: (url: string) => void;
+}
+```
+
+`ChatPage` obtains `ChatOrchestrator` from `getChatPageService()`, subscribes in `aboutToAppear`, stores the unsubscribe closure, and calls it in `aboutToDisappear`.
+
+### 3. Contracts
+
+- There is one active chat lifecycle per `ChatOrchestrator`. `ChatPage` derives generating state from `preparing`, `thinking`, `searching`, or `streaming`; while generating it sends `stop()` and disables draft/session mutation.
+- `applyViewState` is the only subscription path. It syncs `ChatMessageDataSource`, selection, request phase, typed message sources, and context-truncation notice from one `ChatViewState` snapshot.
+- The composer accepts non-empty trimmed text or a draft with `0..4` normalized images. Gallery/camera cancellation is silent; a fifth image and invalid image have fixed local feedback.
+- Draft thumbnails use sandbox-relative normalized paths only. The page never receives picker URI, image bytes, or Data URL. On accepted send it clears its display draft; on rejection/failure it reloads `runtime.listDraftAttachments()` so ownership restored by the orchestrator is visible again.
+- `LazyForEach` uses `ChatMessageDataSource` and `message.id` as its stable key. A streaming delta must update only the last row (`onDataChange`), append only a new row, or deliberately reload after an identity-changing operation.
+- `MarkdownMessage` uses `markdownRenderPlan`: safe text only, incremental parse while streaming, terminal parse after completion. HTML, images, LaTex, audio/video, and other unsafe Markdown plugins remain disabled.
+- `SearchSources` renders `searchSourceDisplayItems`, not raw source records. Sources are projected by assistant `messageId`, so restored history displays only citations belonging to that reply.
+- Clipboard/browser calls go through `ChatPlatformAdapter`; every source and Markdown link is revalidated at the final open boundary.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required UI behavior |
+| --- | --- |
+| missing injected runtime | show fixed generic recovery state; do not construct container locally |
+| empty text and no draft image | leave send disabled/no-op |
+| active generation | send button means stop; picker, new session, rename, and delete are unavailable |
+| picker cancelled | preserve draft and show no error toast |
+| fourth image already present | do not launch/accept another image; show limit message |
+| normalization or send-turn persistence fails | show safe error; restore/reload existing normalized draft when applicable |
+| malformed, `file:`, `data:`, or `javascript:` source | reject open and show fixed toast |
+| reader has scrolled away from bottom | increment unread affordance; do not force-scroll on delta |
+
+### 5. Good / Base / Bad
+
+- Good: `messageRow` passes `sourcesForMessage(this.messageSources, message.id)` into `SearchSources` and delegates opening to `ChatPlatformAdapter`.
+- Good: `AttachmentStrip` gets display-only `AttachmentPreviewItem` values and reports an id through `onRemove`.
+- Base: suggestion cards update only `this.draft`; they never call `send` or a network API.
+- Bad: `ForEach(messages, ...)` without stable message identity for a streaming transcript, rendering raw Markdown HTML, or holding base64/picker URIs in `@State`.
+
+### 6. Tests Required
+
+- Extend `ChatUiContractCases.ets` for fill-only suggestions, status/effort labels, Markdown safety/terminal parsing, 500-row last-item updates, scroll pin/unread policy, source filtering, and safe source opening.
+- Extend `ChatOrchestratorContractCases.ets` for one-active-run behavior, restart/stop, source persistence/reopen, four-image current-message encoding, and persistence-failure draft restoration.
+- Perform an emulator UI smoke for launch, drawer, send/stop, settings route, and `uitest dumpLayout`. A physical-device pass additionally covers picker/camera, dark mode, largest font, reduced motion, and screen-reader order.
+
+### 7. Wrong vs Correct
+
+```ts
+// Wrong: discard a visible image when persistence rejects the turn.
+const accepted = await runtime.send(input);
+if (!accepted) this.draftAttachments = [];
+
+// Correct: application restores ownership; page re-reads the draft.
+const accepted = await runtime.send(input);
+if (accepted) this.draftAttachments = [];
+else this.draftAttachments = runtime.listDraftAttachments();
+```
+
+## Visual and Accessibility Rules
+
+- Read colors, spacing, radius, type, motion, and control sizes from `DesignTokens.ets`; do not introduce page-local palette literals except component default props that mirror the token palette.
+- Use `scaledTextSize` for text, allow layout to grow, and cap decorative text with `maxFontScale(2)` only where the layout needs an explicit bound. Do not make a control shorter than `TangbaoTokens.control.minimumTouchTarget` (48vp) unless it is a documented compact action (40vp).
+- Every icon-only action and every actionable source must have an accessible Chinese label. Keep the reading order: reply/status, source list, then reply actions.
+- The sugar-wrapper ribbon appears only for the active assistant response. With reduced motion, render its static accent instead of an animation.

@@ -1,0 +1,39 @@
+# HarmonyOS / DevEco build output and local tooling state
+**/build/
+*.hap
+/release-artifacts/
+.hvigor/
+.hvigor-phase-*/
+.ohos/
+node_modules/
+oh_modules/
+
+# Per-machine configuration and diagnostics
+local.properties
+local.properties.*
+*.local.json
+*.local.json5
+**/build-profile.local.json5
+**/signing-config.local.json5
+*.hilog
+*.log
+logs/
+
+# Signing material and developer credentials
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.key
+*.pem
+*.cer
+*.crt
+*.p7b
+*.csr
+*.profile
+
+# Trellis runtime state and Python bytecode
+.trellis/.developer
+.trellis/.runtime/
+__pycache__/
+*.py[cod]

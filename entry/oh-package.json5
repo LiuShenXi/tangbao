@@ -1,0 +1,14 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "Tangbao entry module.",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {
+    "@cangjie-tpc/markdown_hybrid": "1.3.6"
+  },
+  "devDependencies": {
+    "@ohos/hypium": "1.0.28"
+  }
+}
