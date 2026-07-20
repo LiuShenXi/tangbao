@@ -13,6 +13,7 @@ import {
   displayModel,
   effortLabel,
   generationStatus,
+  modelEffortLabel,
   searchFallbackNotice,
   sourcesForMessage,
   shouldAutoScroll,
@@ -57,8 +58,6 @@ export struct ChatPage {
   @State drawerVisible: boolean = false;
   @State sessions: Array<ChatSession> = [];
   @State currentSessionId: string = '';
-  @State currentSessionTitle: string = '';
-  @State currentSessionUpdatedAt: number = 0;
   @State selectedModel: ModelKind = 'terra';
   @State selectedEffort: ReasoningEffort = 'medium';
   @State requestPhase: RequestPhase = 'idle';
@@ -73,7 +72,7 @@ export struct ChatPage {
   @State messageAttachments: Array<Attachment> = [];
   @State messageSources: Array<SearchSource> = [];
   @State mediaNotice: string = '';
-  @State effortMenuVisible: boolean = false;
+  @State modelEffortMenuVisible: boolean = false;
   private readonly messageDataSource: ChatMessageDataSource = new ChatMessageDataSource();
   private readonly messageScroller: Scroller = new Scroller();
   private stopSubscription: (() => void) | undefined = undefined;
@@ -307,13 +306,23 @@ export struct ChatPage {
     }
   }
 
+  @Builder
+  private modelSelectionMark(modelKind: ModelKind): void {
+    if (this.selectedModel === modelKind) {
+      this.selectedEffortCheck(this.palette.primary)
+    } else {
+      Blank()
+        .width(16)
+        .height(16)
+    }
+  }
+
   private applyViewState(next: ChatViewState): void {
     const beforeSessionId = this.currentSessionId;
+    const wasGenerating = this.isGenerating();
     const change = this.messageDataSource.sync(next.messages);
     this.viewState = next;
     this.currentSessionId = next.session?.id ?? '';
-    this.currentSessionTitle = next.session?.title ?? '';
-    this.currentSessionUpdatedAt = next.session?.updatedAt ?? 0;
     this.selectedModel = next.selection?.profile.kind ?? this.selectedModel;
     this.selectedEffort = next.selection?.effort ?? this.selectedEffort;
     this.requestPhase = next.request.phase;
@@ -326,7 +335,8 @@ export struct ChatPage {
     this.latestFailureAction = chatFailureAction(next.request.error);
     this.errorMessage = next.request.phase === 'failed' || next.request.phase === 'interrupted' ?
       chatErrorMessage(next.request.error) : '';
-    if (shouldAutoScroll(this.pinnedToBottom, this.userJustSent, change)) {
+    const terminalRendererSwap = wasGenerating && !this.isGenerating();
+    if (shouldAutoScroll(this.pinnedToBottom, this.userJustSent, change, terminalRendererSwap)) {
       this.scrollToBottom();
       this.unreadMessageCount = 0;
     } else {
@@ -345,17 +355,6 @@ export struct ChatPage {
       }
     }
     return '';
-  }
-
-  /** The transcript header stays inside the page layer and consumes the existing typed session projection. */
-  private conversationUpdatedAtText(): string {
-    if (this.currentSessionUpdatedAt <= 0) {
-      return '';
-    }
-    const updated = new Date(this.currentSessionUpdatedAt);
-    const hour = updated.getHours() < 10 ? '0' + updated.getHours().toString() : updated.getHours().toString();
-    const minute = updated.getMinutes() < 10 ? '0' + updated.getMinutes().toString() : updated.getMinutes().toString();
-    return '今天 ' + hour + ':' + minute;
   }
 
   private scrollToBottom(): void {
@@ -575,8 +574,13 @@ export struct ChatPage {
   }
 
   private async chooseEffortFromPopup(effort: ReasoningEffort): Promise<void> {
-    this.effortMenuVisible = false;
+    this.modelEffortMenuVisible = false;
     await this.chooseEffort(effort);
+  }
+
+  private async chooseModelFromPopup(modelKind: ModelKind): Promise<void> {
+    this.modelEffortMenuVisible = false;
+    await this.chooseModel(modelKind);
   }
 
   private async sendOrStop(): Promise<void> {
@@ -628,46 +632,116 @@ export struct ChatPage {
   }
 
   @Builder
-  private effortSelector(): void {
+  private modelEffortSelector(): void {
     Button() {
       Row({ space: TangbaoTokens.space.xs }) {
-        Text(effortLabel(this.selectedEffort))
+        Text(modelEffortLabel(this.selectedModel, this.selectedEffort))
           .fontSize(this.textSize(TangbaoTokens.type.caption))
-          .fontColor(this.palette.primary)
+          .fontColor(this.palette.textPrimary)
           .fontWeight(FontWeight.Medium)
-          .maxFontScale(1.5)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .maxFontScale(1.35)
         this.chevronDownIcon(this.palette.textSecondary)
       }
-      .width(83)
-      .height(27)
+      .width('100%')
+      .height(34)
       .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
-      .backgroundColor(this.palette.surface)
-      .borderRadius(9)
+      .backgroundColor(this.palette.primarySoft)
+      .border({ width: 0.5, color: this.palette.outline })
+      .borderRadius(TangbaoTokens.radius.pill)
       .justifyContent(FlexAlign.SpaceBetween)
       .alignItems(VerticalAlign.Center)
     }
-      .width(104)
+      .layoutWeight(1)
       .height(TangbaoTokens.control.minimumTouchTarget)
       .padding(0)
       .backgroundColor(Color.Transparent)
-      .borderRadius(9)
-      .accessibilityText('思考强度，' + effortLabel(this.selectedEffort))
-      .onClick((): void => { this.effortMenuVisible = !this.effortMenuVisible; })
-      .bindPopup(this.effortMenuVisible, {
-        builder: this.effortDropdown,
-        placement: Placement.TopLeft,
-        offset: { x: 82, y: 0 },
+      .borderRadius(TangbaoTokens.radius.pill)
+      .accessibilityText(modelEffortLabel(this.selectedModel, this.selectedEffort))
+      .onClick((): void => { this.modelEffortMenuVisible = !this.modelEffortMenuVisible; })
+      .bindPopup(this.modelEffortMenuVisible, {
+        builder: this.modelEffortDropdown,
+        placement: Placement.Bottom,
+        offset: { x: 0, y: 4 },
         targetSpace: 4,
         enableArrow: false,
         popupColor: Color.Transparent,
         mask: false,
-        onStateChange: (event: PopupVisibilityEvent): void => { this.effortMenuVisible = event.isVisible; }
+        onStateChange: (event: PopupVisibilityEvent): void => { this.modelEffortMenuVisible = event.isVisible; }
       })
   }
 
   @Builder
-  private effortDropdown(): void {
+  private modelEffortDropdown(): void {
     Column({ space: TangbaoTokens.space.xs }) {
+      Text('模型')
+        .fontSize(this.textSize(11))
+        .fontColor(this.palette.textSecondary)
+        .maxFontScale(1.5)
+        .padding({ left: TangbaoTokens.space.sm, top: TangbaoTokens.space.xs })
+        .accessibilityText('选择模型')
+
+      Button() {
+        Row({ space: TangbaoTokens.space.sm }) {
+          this.modelSelectionMark('terra')
+          Text(displayModel('terra'))
+            .fontSize(this.textSize(TangbaoTokens.type.caption))
+            .fontColor(this.selectedModel === 'terra' ? this.palette.primary : this.palette.textPrimary)
+            .fontWeight(FontWeight.Medium)
+            .maxFontScale(1.6)
+        }
+        .width('100%')
+        .height('100%')
+        .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
+        .backgroundColor(this.selectedModel === 'terra' ? this.palette.primarySoft : Color.Transparent)
+        .borderRadius(9)
+        .alignItems(VerticalAlign.Center)
+      }
+        .width('100%')
+        .height(TangbaoTokens.control.minimumTouchTarget)
+        .padding(0)
+        .backgroundColor(Color.Transparent)
+        .borderRadius(9)
+        .accessibilityText(displayModel('terra'))
+        .onClick((): void => { this.runPageAction(this.chooseModelFromPopup('terra')); })
+
+      Button() {
+        Row({ space: TangbaoTokens.space.sm }) {
+          this.modelSelectionMark('sol')
+          Text(displayModel('sol'))
+            .fontSize(this.textSize(TangbaoTokens.type.caption))
+            .fontColor(this.selectedModel === 'sol' ? this.palette.primary : this.palette.textPrimary)
+            .fontWeight(FontWeight.Medium)
+            .maxFontScale(1.6)
+        }
+        .width('100%')
+        .height('100%')
+        .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
+        .backgroundColor(this.selectedModel === 'sol' ? this.palette.primarySoft : Color.Transparent)
+        .borderRadius(9)
+        .alignItems(VerticalAlign.Center)
+      }
+        .width('100%')
+        .height(TangbaoTokens.control.minimumTouchTarget)
+        .padding(0)
+        .backgroundColor(Color.Transparent)
+        .borderRadius(9)
+        .accessibilityText(displayModel('sol'))
+        .onClick((): void => { this.runPageAction(this.chooseModelFromPopup('sol')); })
+
+      Row()
+        .width('100%')
+        .height(1)
+        .backgroundColor(this.palette.outline)
+
+      Text('思考强度')
+        .fontSize(this.textSize(11))
+        .fontColor(this.palette.textSecondary)
+        .maxFontScale(1.5)
+        .padding({ left: TangbaoTokens.space.sm, top: TangbaoTokens.space.xs })
+        .accessibilityText('选择思考强度')
+
       Button() {
         Row({ space: TangbaoTokens.space.sm }) {
           this.effortSelectionMark('medium')
@@ -685,7 +759,7 @@ export struct ChatPage {
         .alignItems(VerticalAlign.Center)
       }
         .width('100%')
-        .height(35)
+        .height(TangbaoTokens.control.minimumTouchTarget)
         .padding(0)
         .backgroundColor(Color.Transparent)
         .accessibilityText('标准，推荐')
@@ -708,7 +782,7 @@ export struct ChatPage {
         .alignItems(VerticalAlign.Center)
       }
         .width('100%')
-        .height(36)
+        .height(TangbaoTokens.control.minimumTouchTarget)
         .padding(0)
         .backgroundColor(Color.Transparent)
         .borderRadius(9)
@@ -743,14 +817,14 @@ export struct ChatPage {
         .alignItems(VerticalAlign.Center)
       }
         .width('100%')
-        .height(52)
+        .height(56)
         .padding(0)
         .backgroundColor(Color.Transparent)
         .borderRadius(9)
         .accessibilityText('最高，响应更慢且消耗更多')
         .onClick((): void => { this.runPageAction(this.chooseEffortFromPopup('xhigh')); })
     }
-    .width(228)
+    .width(250)
     .padding(TangbaoTokens.space.sm)
     .backgroundColor(this.palette.surface)
     .border({ width: 0.5, color: this.palette.outline })
@@ -886,33 +960,7 @@ export struct ChatPage {
           this.drawerVisible = true;
           this.runPageAction(this.refreshSessions());
         })
-      Button() {
-        Row({ space: TangbaoTokens.space.xs }) {
-          Text(displayModel(this.selectedModel))
-            .fontColor(this.palette.textSecondary)
-            .fontSize(this.textSize(TangbaoTokens.type.caption))
-            .fontWeight(FontWeight.Medium)
-            .maxFontScale(1.4)
-          this.chevronDownIcon(this.palette.textSecondary)
-        }
-        .width(148)
-        .height(28)
-        .padding({ left: TangbaoTokens.space.md, right: TangbaoTokens.space.md })
-        .backgroundColor(this.palette.surfaceMuted)
-        .borderRadius(9)
-        .justifyContent(FlexAlign.SpaceBetween)
-        .alignItems(VerticalAlign.Center)
-      }
-        .width(156)
-        .height(TangbaoTokens.control.minimumTouchTarget)
-        .padding(0)
-        .backgroundColor(Color.Transparent)
-        .borderRadius(9)
-        .accessibilityText('当前模型，' + displayModel(this.selectedModel))
-        .bindMenu([
-          { value: 'Terra · 日常', action: (): void => { this.runPageAction(this.chooseModel('terra')); } },
-          { value: 'Sol · 强力', action: (): void => { this.runPageAction(this.chooseModel('sol')); } }
-        ])
+      this.modelEffortSelector()
       Button() {
         this.plusIcon(this.palette.primary)
       }
@@ -929,36 +977,6 @@ export struct ChatPage {
     .padding({ left: TangbaoTokens.space.lg, right: TangbaoTokens.space.lg, top: TangbaoTokens.space.sm })
     .justifyContent(FlexAlign.SpaceBetween)
     .alignItems(VerticalAlign.Center)
-  }
-
-  @Builder
-  private conversationHeader(): void {
-    if (this.messageCount > 0 && this.currentSessionTitle.length > 0) {
-      Column({ space: TangbaoTokens.space.xs }) {
-        Row()
-          .width('100%')
-          .height(1)
-          .backgroundColor(this.palette.outline)
-        Column({ space: 2 }) {
-          Text(this.currentSessionTitle)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .fontSize(this.textSize(18))
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.palette.textPrimary)
-            .maxFontScale(1.6)
-          Text(this.conversationUpdatedAtText())
-            .fontSize(this.textSize(TangbaoTokens.type.caption))
-            .fontColor(this.palette.textSecondary)
-            .maxFontScale(1.5)
-            .accessibilityText('会话更新于' + this.conversationUpdatedAtText())
-        }
-        .width('100%')
-        .padding({ left: TangbaoTokens.space.lg, right: TangbaoTokens.space.lg, top: TangbaoTokens.space.xs })
-        .alignItems(HorizontalAlign.Start)
-      }
-      .width('100%')
-    }
   }
 
   @Builder
@@ -1052,8 +1070,8 @@ export struct ChatPage {
     Column({ space: TangbaoTokens.space.xs }) {
       this.inlineComposerError()
       Column({ space: TangbaoTokens.space.xs }) {
-        Row() {
-          this.effortSelector()
+        if (this.draftAttachments.length > 0) {
+          Row() {
           if (this.draftAttachments.length > 0) {
             Text(this.draftAttachments.length.toString() + ' / 4')
               .fontSize(this.textSize(TangbaoTokens.type.caption))
@@ -1063,8 +1081,9 @@ export struct ChatPage {
           }
         }
         .width('100%')
-        .height(44)
-        .alignItems(VerticalAlign.Center)
+        .height(this.draftAttachments.length > 0 ? 24 : 0)
+          .alignItems(VerticalAlign.Center)
+        }
 
         if (this.draftAttachments.length > 0) {
           AttachmentStrip({
@@ -1074,11 +1093,6 @@ export struct ChatPage {
             onRemove: (attachmentId: string): void => { this.runPageAction(this.removeDraftAttachment(attachmentId)); }
           })
         }
-
-        Row()
-          .width('100%')
-          .height(1)
-          .backgroundColor(this.palette.outline)
 
         Row() {
           Button() {
@@ -1125,7 +1139,7 @@ export struct ChatPage {
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .constraintSize({ minHeight: 137 })
+      .constraintSize({ minHeight: 64 })
       .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm, top: TangbaoTokens.space.sm, bottom: TangbaoTokens.space.sm })
       .backgroundColor(this.palette.surfaceMuted)
       .border({ width: 0.5, color: this.palette.outline })
@@ -1138,7 +1152,6 @@ export struct ChatPage {
     Stack({ alignContent: Alignment.TopStart }) {
       Column({ space: TangbaoTokens.space.sm }) {
         this.headerBar()
-        this.conversationHeader()
 
         if (this.contextTruncated) {
           Text('本次请求仅携带最近 12 轮文字对话。')
@@ -1163,9 +1176,7 @@ export struct ChatPage {
           .width('100%')
           .layoutWeight(1)
           .padding({ left: TangbaoTokens.space.lg, right: TangbaoTokens.space.lg })
-          .stackFromEnd(true)
           .cachedCount(12)
-          .maintainVisibleContentPosition(true)
           .onScroll((): void => { this.pinnedToBottom = false; })
           .onReachEnd((): void => {
             this.pinnedToBottom = true;

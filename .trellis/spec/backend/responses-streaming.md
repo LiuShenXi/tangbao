@@ -59,7 +59,7 @@ Only `ResponsesRequestBuilder` owns these wire names. `ResponsesEventDecoder` is
 - `Utf8SseDecoder` receives arbitrary `ArrayBuffer` chunks. TCP/network chunks are not frames: preserve incomplete UTF-8 code points and SSE lines until a blank-line frame terminator.
 - Ignore comments and empty SSE fields. Split multi-line `data:` fields correctly. Provider payload text and HTTP-error bodies exist only long enough for `ResponsesEventDecoder` to map them.
 - Event handling is closed: text deltas, reasoning start, search activity/sources, usage, `completed`, `cancelled`, and sanitized `failed`. Unknown event types may be reported only as a validated type token (maximum 120 `[A-Za-z0-9._-]` characters), then ignored.
-- A successful HTTP status is 2xx. NetworkKit may deliver many `dataReceive` callbacks before the `requestInStream()` status promise settles, so pre-status data is bounded at 2,048 chunks and 8 MiB rather than a tiny frame-count assumption. After status settles, decode queued data only for 2xx responses.
+- A successful HTTP status is 2xx. On API-23/24 devices, NetworkKit may deliver `dataReceive` callbacks while the `requestInStream()` status promise remains pending until `dataEnd`. Before a typed `response.created` / `response.in_progress` lifecycle event is decoded, raw data stays bounded at 2,048 chunks and 8 MiB and typed events remain status-gated. Once that lifecycle event validates the Responses stream, forward non-terminal typed events (`textDelta`, reasoning/search activity, sources) immediately so the UI can stream; keep every terminal-frame event (`usage`, `completed`, `failed`) deferred until a confirmed 2xx status. A compatibility stream with no lifecycle event releases its decoded events only after 2xx and never reparses/replays the queued bytes.
 - `response.output_text.done` sets a transport-only `outputTextDone` marker. If no prior text delta was received and its `text` field is non-empty, emit that text exactly once. A clean 2xx close may complete only when this marker was seen; otherwise a close before `response.completed` is `interrupted`.
 
 ### Strict search degradation
@@ -83,16 +83,20 @@ Only `ResponsesRequestBuilder` owns these wire names. `ResponsesEventDecoder` is
 | Malformed JSON, unknown event, invalid URL/source/citation | No raw exception crosses the decoder; unsafe item is ignored | Preserve valid prior stream state. |
 | Cancellation | `cancelled` once and request destroyed | Ignore all late callbacks. |
 | More than 2,048 chunks or 8 MiB arrive before HTTP status | `networkUnavailable` / `pre_status_overflow` | Cancel safely; never buffer without a bound. |
+| Valid `response.created` / `response.in_progress` then text deltas arrive while status is pending | typed non-terminal events | Publish live deltas immediately; do not wait for `dataEnd` or synthesize a post-completion typewriter replay. |
+| No lifecycle event arrives before status | bounded raw prefix plus typed compatibility events | Release once only after 2xx; on non-2xx emit only the sanitized HTTP/provider failure. |
 | 2xx stream closes after validated `response.output_text.done`, without trailing `response.completed` | `completed` compatibility path | Preserve final text once; never infer completion from `[DONE]` or raw `dataEnd`. |
 | 2xx stream ends before both completion signals | `interrupted` / `stream_closed_early` | Preserve draft via checkpoint/finalization path; do not claim success. |
 
 ## 5. Good / Base / Bad Cases
 
 - **Good:** a Terra request with one current normalized JPEG produces `input_text` plus one `input_image`, `reasoning.effort: 'high'`, search fields, `store: false`, and `/responses`. A normal `response.completed` emits usage (with non-negative integer token values) followed by `completed`; a clean-close compatibility stream may instead finish only after `response.output_text.done`.
+- **Good:** `response.created` and two real text delta frames arrive before NetworkKit resolves the HTTP status. The two deltas reach `ChatOrchestrator` immediately, while usage/completion remain deferred until status 200.
 - **Base:** a text-only Sol request sends no image parts. The model may choose not to search; this is a normal completed response, not a fallback.
 - **Bad:** receive an `invalid_request_error` unrelated to `web_search`, then resend without tools. This can duplicate a paid request and hides a genuine request bug.
 - **Bad:** encode assistant history as `input_text`; the first request works, then the second request fails only after assistant history exists.
 - **Bad:** cap pre-status delivery at an arbitrary small chunk count such as 16; NetworkKit chunk boundaries are not SSE event boundaries and a valid response can exceed it before status settles.
+- **Bad:** hold every valid SSE delta until `requestInStream()` resolves; on affected devices that promise resolves only at `dataEnd`, producing a final-only answer despite a real streamed response.
 - **Bad:** mark the stream complete when `[DONE]` arrives or merely when `dataEnd` fires. Neither signal proves that final output text was received.
 - **Bad:** log `bodyText`, `Authorization`, a full SSE frame, an HTTP error payload, or an image Data URL while diagnosing a stream.
 - **Good:** production-safe diagnostics use the fixed `TangbaoNetwork` tag and only `stage=request_build`, `stage=request_start`, `stage=http_status`, or `stage=request_start_failed` plus a public stable/status code. They never include URL, prompt, request body/size, credential, image bytes, raw provider body, or answer text.
@@ -106,7 +110,7 @@ Update `entry/src/ohosTest/ets/test/StreamingContractCases.ets` for any wire or 
 - normal search fields are exact, and they disappear only on the typed compatibility retry;
 - zero through four current images work, historical images remain text-only, and invalid/oversized image data is rejected;
 - every practical UTF-8 byte partition, multi-line SSE frames, comments, empty fields, and optional `[DONE]`;
-- lifecycle, usage clamping, source URL normalization/deduplication, citation ranges, malformed/unknown events, cancellation, status ordering, more than 16 valid pre-status chunks, bounded overflow, `output_text.done` full-text fallback, compatible clean close, and close-before-both-terminal-signals;
+- lifecycle, usage clamping, source URL normalization/deduplication, citation ranges, malformed/unknown events, cancellation, status ordering, live non-terminal delivery before a delayed status, terminal status gating, a no-lifecycle compatibility stream delivered exactly once, more than 16 valid pre-status chunks, bounded overflow, `output_text.done` full-text fallback, compatible clean close, and close-before-both-terminal-signals;
 - HTTP/NetworkKit/provider failures map to `AppError` without retaining a provider body; and
 - `ChatOrchestratorContractCases.ets` proves the fallback is once-only, tool-specific, and process-local.
 
@@ -134,10 +138,16 @@ if (run.webSearchEnabled && !run.searchFallbackUsed && error.kind === 'searchUns
   return;
 }
 
-// ResponsesStreamTransport.ets: completion requires a typed provider event.
-if (!this.cancelled && !this.terminal && this.outputTextDone) {
-  this.emit({ kind: 'completed' });
-} else if (!this.cancelled && !this.terminal) {
-  this.fail(appError('interrupted', 'The connection ended before the response completed.', true, 'stream_closed_early'));
+// ResponsesStreamTransport.ets: real deltas may pass after a typed lifecycle,
+// but terminal events remain status-gated.
+if (event.kind === 'started') {
+  this.providerLifecycleValidated = true;
+  this.emit(event);
+} else if (event.kind === 'completed' || event.kind === 'failed') {
+  this.deferredStatusEvents.push(event);
+} else if (this.providerLifecycleValidated) {
+  this.emit(event);
+} else {
+  this.unvalidatedEvents.push(event);
 }
 ```

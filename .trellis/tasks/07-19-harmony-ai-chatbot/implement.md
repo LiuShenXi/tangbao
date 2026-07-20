@@ -225,15 +225,15 @@ Rollback:
 
 ### G1. Chat shell
 
-- [ ] 实现 header、drawer、new chat、model selector、effort selector。
-- [ ] 实现 Lazy message list、composer、keyboard avoidance 和 scroll-to-bottom。
+- [x] 实现 header、drawer、new chat，以及顶部合并的 model/effort selector；正文不重复显示会话标题/时间。
+- [x] 实现 Lazy message list、紧凑 composer、keyboard avoidance 和 scroll-to-bottom；仅在附件/错误存在时扩展输入区。
 - [ ] 实现 4 个空白页快捷建议，只填充不发送。
 
 ### G2. Message rendering
 
 - [ ] 集成 Markdown adapter，支持约定语法。
 - [ ] 代码块复制、链接安全打开。
-- [ ] 流式时节流 Markdown 分析，完成后做最终渲染。
+- [x] 流式时使用轻量原生文本并保持列表顶部锚定，完成后只做一次最终 Markdown 渲染；增量更新不触发重复滚底。
 - [ ] 实现复制回答、回答详情和 token 元信息入口。
 
 ### G3. Session drawer

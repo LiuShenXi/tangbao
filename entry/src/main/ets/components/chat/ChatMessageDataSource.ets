@@ -36,10 +36,11 @@ export class ChatMessageDataSource implements IDataSource {
   }
 
   /**
-   * LazyForEach keeps a child component when its generated key is unchanged.
-   * The Markdown renderer does not reliably refresh from an updated @Prop on
-   * API 24, so the active assistant row needs a presentation revision key.
-   * Message identity remains `id`; only that row's component is rebuilt.
+   * API 24 LazyForEach does not reliably rebind an updated object into the
+   * existing child when its key stays unchanged. The presentation revision
+   * therefore remains in the key so live text is visible, but the active row
+   * renders only lightweight Text; the native Markdown component is created
+   * once after terminal status.
    */
   renderKey(message: ChatMessage): string {
     return message.id + ':' + message.status + ':' + message.updatedAt.toString() + ':' + message.text.length.toString();

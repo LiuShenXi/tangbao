@@ -52,6 +52,7 @@ export interface MarkdownRenderPlan {
   content: string;
   isInputEnded: boolean;
   incrementalAnalysis: boolean;
+  plainTextWhileStreaming: boolean;
 }
 
 /**
@@ -66,13 +67,19 @@ export function safeMarkdownContent(value: string): string {
     .replace(/\$[^$\n]+\$/g, '[公式内容未在此显示]');
 }
 
-/** Active replies use incremental parsing; terminal replies always receive a full parse. */
+/**
+ * Active replies stay on a lightweight plain-text surface. Rebuilding the
+ * native Markdown component for every delta causes the whole list row to
+ * remeasure and visibly jump on device. Terminal replies receive one full
+ * Markdown parse after the stream settles.
+ */
 export function markdownRenderPlan(message: ChatMessage): MarkdownRenderPlan {
   const streaming = message.status === 'streaming';
   return {
     content: safeMarkdownContent(message.text),
     isInputEnded: !streaming,
-    incrementalAnalysis: streaming
+    incrementalAnalysis: false,
+    plainTextWhileStreaming: streaming
   };
 }
 
@@ -96,9 +103,24 @@ export function listChangeFor(previous: Array<ChatMessage>, next: Array<ChatMess
   return { kind: 'reload' };
 }
 
-/** The viewport stays still while the reader is above the newest answer. */
-export function shouldAutoScroll(isPinnedToBottom: boolean, userJustSent: boolean, change: ChatListChange): boolean {
-  return userJustSent || (isPinnedToBottom && change.kind !== 'none');
+/**
+ * The viewport stays still while the reader is above the newest answer. The
+ * streaming-to-terminal renderer swap is deliberately excluded: scrolling
+ * to the bottom during that one-time Markdown remeasure makes the whole
+ * transcript jump, even when its live text stayed anchored correctly.
+ */
+export function shouldAutoScroll(
+  isPinnedToBottom: boolean,
+  userJustSent: boolean,
+  change: ChatListChange,
+  terminalRendererSwap: boolean = false
+): boolean {
+  if (terminalRendererSwap) {
+    return false;
+  }
+  // Existing rows grow in place. Repeated scroll-to-bottom calls for `last`
+  // updates fight ArkUI's list measurement and move the whole transcript.
+  return userJustSent || (isPinnedToBottom && change.kind === 'append');
 }
 
 export function unreadMessageIncrement(isPinnedToBottom: boolean, change: ChatListChange): number {
@@ -174,6 +196,11 @@ export function effortLabel(effort: ReasoningEffort): string {
 
 export function displayModel(kind: 'terra' | 'sol' | undefined): string {
   return kind === 'sol' ? 'Sol · 强力' : 'Terra · 日常';
+}
+
+/** A single toolbar label keeps the next-request model and effort visible together. */
+export function modelEffortLabel(kind: 'terra' | 'sol' | undefined, effort: ReasoningEffort): string {
+  return displayModel(kind) + ' · ' + effortLabel(effort);
 }
 
 /**

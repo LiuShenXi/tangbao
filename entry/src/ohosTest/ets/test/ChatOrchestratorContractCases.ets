@@ -559,6 +559,43 @@ export async function verifyF3CompletesAfterCheckpointAndCoalescesUi(): Promise<
   assertCondition(checkpointIndex >= 0 && checkpointIndex < finalIndex, 'Completion must flush the checkpoint before finalization.');
 }
 
+interface PublishedAssistantSnapshot {
+  phase: string;
+  text: string;
+}
+
+/** Proves the 50 ms publisher exposes received transport deltas, not a post-completion typewriter replay. */
+export async function verifyF3PublishesReceivedDeltaBeforeCompletion(): Promise<void> {
+  const value = fixture();
+  const published: Array<PublishedAssistantSnapshot> = [];
+  value.orchestrator.subscribe((state): void => {
+    const assistant = state.messages.length === 0 ? undefined : state.messages[state.messages.length - 1];
+    published.push({ phase: state.request.phase, text: assistant?.text ?? '' });
+  });
+  assertCondition(await value.orchestrator.send({ text: 'stream this response' }), 'A streaming turn must start.');
+  await settle();
+  value.network.emit({ kind: 'textDelta', delta: 'first real delta' });
+  await settle();
+  value.scheduler.fireAll();
+  let liveDeltaWasPublished = false;
+  for (let index = 0; index < published.length; index += 1) {
+    if (published[index].phase === 'streaming' && published[index].text === 'first real delta') {
+      liveDeltaWasPublished = true;
+    }
+  }
+  assertCondition(
+    liveDeltaWasPublished && value.orchestrator.getSnapshot().request.phase === 'streaming',
+    'The coalesced UI must receive a real transport delta while the request is still streaming, before completion exists.'
+  );
+  value.network.emit({ kind: 'textDelta', delta: ' second delta' });
+  value.network.emit({ kind: 'completed' });
+  await settle();
+  assertCondition(
+    value.orchestrator.getSnapshot().messages[1].text === 'first real delta second delta',
+    'Terminal rendering must preserve the same accumulated live text without a synthetic character-by-character replay.'
+  );
+}
+
 export async function verifyF3StopCancelsAndFinalizesPartialText(): Promise<void> {
   const value = fixture();
   await value.orchestrator.send({ text: 'stop me' });
@@ -1016,6 +1053,7 @@ export const CHAT_ORCHESTRATOR_CONTRACT_CASES: Array<ChatOrchestratorContractCas
   { name: 'creates a new turn from safe dynamic settings', verify: verifyF3CreatesTurnWithSafeSettingsAndDynamicSnapshots },
   { name: 'snapshots every approved model and effort combination', verify: verifyF3SnapshotsEverySupportedModelEffortCombination },
   { name: 'coalesces UI updates and checkpoints before completion', verify: verifyF3CompletesAfterCheckpointAndCoalescesUi },
+  { name: 'publishes received deltas before terminal completion', verify: verifyF3PublishesReceivedDeltaBeforeCompletion },
   { name: 'stops and finalizes partial text as cancelled', verify: verifyF3StopCancelsAndFinalizesPartialText },
   { name: 'maps safe failures to manual retry state', verify: verifyF3MapsFailureToSafeManualRetryState },
   { name: 'gates stale reload and the next send until terminal persistence', verify: verifyF3TerminalPersistenceBlocksStaleReloadAndNextSend },

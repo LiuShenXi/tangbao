@@ -64,7 +64,8 @@ remain a physical-device smoke requirement."
 - [ ] One typed state owner; no page-level duplicate request reducer.
 - [ ] Composer keeps image count at four or fewer and restores a draft after local send failure.
 - [ ] Sources are message-scoped, normalized, and opened only through the safe platform adapter.
-- [ ] Markdown is safe-text-only; stream parsing is incremental and terminal parsing is final.
-- [ ] `LazyForEach` has a stable id and stream updates do not reload the full transcript.
+- [ ] Markdown is safe-text-only; streaming uses lightweight native text and terminal status performs one final Markdown parse.
+- [ ] `LazyForEach` has a stable domain id, only the last presentation row is rebound, and real device snapshots show its first-line Y coordinate stays fixed while text grows.
+- [ ] The list is top-anchored; `last`-row deltas and terminal renderer swaps do not invoke auto-scroll or compete with bottom/visible-position anchoring.
 - [ ] 48vp primary targets, system font scale, dark palette, reduced motion, and labels are preserved.
 - [ ] Sensitive drafts are local, survive only a temporary background/resume, clear on page/process exit, and never appear in persistence, commands, logs, screenshots, or test output.

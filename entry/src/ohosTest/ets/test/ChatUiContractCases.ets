@@ -13,6 +13,7 @@ import {
   generationStatus,
   matchingSessions,
   markdownRenderPlan,
+  modelEffortLabel,
   safeLinkForOpen,
   searchFallbackNotice,
   sourcesForMessage,
@@ -63,6 +64,10 @@ export function verifyG1ModelEffortLabelsAndAccessibleStatuses(): void {
   assertCondition(displayModel('terra') === 'Terra · 日常' && displayModel('sol') === 'Sol · 强力', 'Only the intended daily model labels may appear in chat UI.');
   assertCondition(effortLabel('medium') === '标准' && effortLabel('high') === '深入' && effortLabel('xhigh') === '最高', 'Only three approved efforts may be shown.');
   assertCondition(
+    modelEffortLabel('terra', 'medium') === 'Terra · 日常 · 标准' && modelEffortLabel('sol', 'xhigh') === 'Sol · 强力 · 最高',
+    'The compact toolbar selector must expose both the selected model and its reasoning effort without a raw model ID.'
+  );
+  assertCondition(
     generationStatus('preparing') === '准备中' && generationStatus('thinking') === '正在思考' &&
     generationStatus('searching') === '正在搜索网络' && generationStatus('streaming') === '正在生成',
     'Live status must remain the four safe display strings and never expose reasoning text.'
@@ -88,11 +93,17 @@ export function verifyG2AnswerDetailsUsePersistedLabelsAndUsage(): void {
 export function verifyG2MarkdownStreamingAndSafetyPlan(): void {
   const streaming = message('assistant-1', 'streaming', 'hello <img src="bad"> $x$ ![x](https://bad.example/x.png)');
   const activePlan = markdownRenderPlan(streaming);
-  assertCondition(!activePlan.isInputEnded && activePlan.incrementalAnalysis, 'A streaming answer must opt into incremental parsing.');
+  assertCondition(
+    !activePlan.isInputEnded && !activePlan.incrementalAnalysis && activePlan.plainTextWhileStreaming,
+    'A streaming answer must use the lightweight stable text surface instead of rebuilding native Markdown per delta.'
+  );
   assertCondition(activePlan.content.indexOf('<img') < 0 && activePlan.content.indexOf('![x]') < 0 && activePlan.content.indexOf('$x$') < 0, 'HTML, media and LaTex must not reach the renderer.');
   const completed = message('assistant-1', 'completed', '# final');
   const finalPlan = markdownRenderPlan(completed);
-  assertCondition(finalPlan.isInputEnded && !finalPlan.incrementalAnalysis, 'A completed answer must force one final full parse.');
+  assertCondition(
+    finalPlan.isInputEnded && !finalPlan.incrementalAnalysis && !finalPlan.plainTextWhileStreaming,
+    'A completed answer must force one final full Markdown parse.'
+  );
 }
 
 export function verifyG1StableDataSourceUpdatesOnlyLastStreamingRow(): void {
@@ -113,15 +124,23 @@ export function verifyG1StableDataSourceUpdatesOnlyLastStreamingRow(): void {
   assertCondition(
     source.stableId(updated[499]) === 'message-499' && source.renderKey(many[499]) !== source.renderKey(updated[499]) &&
       source.totalCount() === 500,
-    'Message identity stays stable while the changed Markdown row receives a new render key.'
+    'Message identity stays stable while API 24 receives a new lightweight presentation key for the changed live row.'
   );
 }
 
 export function verifyG1ScrollPinPolicy(): void {
   const append: ChatListChange = { kind: 'append', index: 10, count: 1 };
   assertCondition(shouldAutoScroll(true, false, append), 'A pinned reader should follow a new response.');
+  assertCondition(
+    !shouldAutoScroll(true, false, { kind: 'last', index: 10 }),
+    'An existing streaming row must grow in place without repeated scroll-to-bottom calls.'
+  );
   assertCondition(!shouldAutoScroll(false, false, append) && unreadMessageIncrement(false, append) === 1, 'An unpinned reader must keep position and receive a new-message badge.');
   assertCondition(shouldAutoScroll(false, true, append) && unreadMessageIncrement(true, append) === 0, 'An explicit user send always returns to the bottom.');
+  assertCondition(
+    !shouldAutoScroll(true, false, { kind: 'last', index: 10 }, true),
+    'The final Markdown renderer swap must not trigger a competing scroll-to-bottom jump.'
+  );
 }
 
 export function verifyG3DrawerSortAndSafeLinks(): void {

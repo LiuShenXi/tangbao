@@ -59,6 +59,10 @@ export struct MarkdownMessage {
     return markdownRenderPlan(this.message).incrementalAnalysis;
   }
 
+  private plainTextWhileStreaming(): boolean {
+    return markdownRenderPlan(this.message).plainTextWhileStreaming;
+  }
+
   /** ArkUI applies fp scaling itself; avoid multiplying the linked scale again. */
   private textSize(baseSize: number): number {
     return scaledTextSize(baseSize, 1);
@@ -207,16 +211,26 @@ export struct MarkdownMessage {
       this.assistantIdentity()
 
       if (this.markdownContent().length > 0) {
-        CJMarkdown({
-          content: this.markdownContent(),
-          isInputEnded: this.inputEnded(),
-          incrementalAnalysis: this.incremental(),
-          config: this.markdownConfig(),
-          plugin: this.safePlugin(),
-          useCangjieComponent: true
-        })
+        if (this.plainTextWhileStreaming()) {
+          Text(this.markdownContent())
+            .width('100%')
+            .fontSize(this.textSize(TangbaoTokens.type.body))
+            .fontColor(this.palette.textPrimary)
+            .lineHeight(25)
+            .maxFontScale(2)
+            .accessibilityText('助手回答')
+        } else {
+          CJMarkdown({
+            content: this.markdownContent(),
+            isInputEnded: this.inputEnded(),
+            incrementalAnalysis: this.incremental(),
+            config: this.markdownConfig(),
+            plugin: this.safePlugin(),
+            useCangjieComponent: true
+          })
           .width('100%')
           .accessibilityText('助手回答')
+        }
       }
 
       // Preserve the already-streamed answer above its compact in-progress status.

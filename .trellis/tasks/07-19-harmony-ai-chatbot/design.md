@@ -345,7 +345,7 @@ Transport requirements:
 - ignore comments/empty SSE fields
 - parse each `data:` JSON payload independently
 - normally complete on `response.completed`
-- allow up to 2,048 chunks / 8 MiB before the status promise settles, then reject bounded overflow
+- allow up to 2,048 chunks / 8 MiB of unvalidated pre-status data; after a typed `response.created` / `response.in_progress` frame, forward non-terminal deltas immediately even if NetworkKit delays the status promise until `dataEnd`, while usage/completion/failure remain gated on a confirmed 2xx status
 - treat validated `response.output_text.done` as a compatibility completion only when a clean 2xx close omits the trailing `response.completed`; if no prior delta exists, use its final `text` exactly once
 - tolerate a normal connection close after completion
 - optionally tolerate `[DONE]`, but never use it as proof of completion
@@ -464,7 +464,8 @@ PhotoViewPicker staging may use `openSync` only to acquire nova 14's granted rea
 ### 11.1 Navigation
 
 - Root decides between Onboarding and Chat based on non-secret onboarding flag plus presence of both key aliases.
-- Chat uses a left session drawer, centered model selector and right new-chat action.
+- Chat uses a left session drawer, one centered combined model/effort selector and a right new-chat action. The transcript does not repeat the session title/time above messages; those remain available in the drawer.
+- The composer is one compact 48vp interaction row when no attachment is present and expands only for attachment count/preview or an inline error.
 - Settings is reached from the drawer footer.
 - Image preview is a modal/sheet route and remains replaceable if the third-party preview package is removed.
 - Chat failure banners select fixed Chinese copy from `AppError.kind` (authentication, rate limit, timeout, network, invalid request, interruption, storage); provider or native error text is never rendered.
@@ -509,7 +510,7 @@ The single memorable element is the “sugar-wrapper ribbon”: a narrow, soft v
 
 Wrap `@cangjie-tpc/markdown_hybrid` behind `MarkdownRenderer`:
 
-- incremental content updates are throttled
+- streaming updates render sanitized native text so API-24 does not rebuild/re-measure the Markdown component per delta; terminal status performs one final Markdown parse
 - raw HTML disabled or rendered as plain text
 - links go through `UrlLauncher`
 - code blocks expose copy action
@@ -546,7 +547,7 @@ Recovery examples:
 
 - Lazy list/data source for sessions and messages.
 - Coalesce text delta rendering to approximately one UI update per frame or 30–60 ms.
-- Throttle Markdown re-analysis more aggressively than plain text updates.
+- Do not run Markdown analysis during active streaming; coalesce plain text updates, then run one terminal analysis.
 - Avoid base64 creation until immediately before request; release after request construction.
 - Load attachment thumbnails, not full images, in the message list.
 - Keep the first screen free of document parsers, WebView and unused provider registries.

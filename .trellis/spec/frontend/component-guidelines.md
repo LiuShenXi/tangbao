@@ -37,12 +37,15 @@ export struct SearchSources {
 ### 3. Contracts
 
 - There is one active chat lifecycle per `ChatOrchestrator`. `ChatPage` derives generating state from `preparing`, `thinking`, `searching`, or `streaming`; while generating it sends `stop()` and disables draft/session mutation.
+- The top toolbar owns one combined model/effort selector whose compact label is produced by `modelEffortLabel()`. Its popup exposes the two model choices and three approved effort choices with 48vp targets. The transcript body does not repeat the current session title/time; session naming remains a drawer concern.
 - `applyViewState` is the only subscription path. It syncs `ChatMessageDataSource`, selection, request phase, typed message sources, and context-truncation notice from one `ChatViewState` snapshot.
 - The composer accepts non-empty trimmed text or a draft with `0..4` normalized images. Gallery/camera cancellation is silent; a fifth image and invalid image have fixed local feedback.
+- With no attachment or inline error, the composer is one compact 48vp interaction row inside a 64vp minimum surface. Attachment count/preview and errors expand it only when present; compacting chrome must not shrink the attachment/send/stop touch targets.
 - Draft thumbnails use sandbox-relative normalized paths only. The page never receives picker URI, image bytes, or Data URL. On accepted send it clears its display draft; on rejection/failure it reloads `runtime.listDraftAttachments()` so ownership restored by the orchestrator is visible again.
 - Sent user rows render `attachmentsForMessage(viewState.messageAttachments, message.id)` from sandbox-relative thumbnail paths. A 1–4 image grid stays above the optional text bubble; an image-only message must not create an empty colored text bubble. Composer and sent-message thumbnails are separate projections even when they reference the same finalized files.
-- `LazyForEach` uses `ChatMessageDataSource`; `message.id` remains domain identity while the render key also carries the row presentation revision. A streaming delta must update only the last row (`onDataChange`), append only a new row, or deliberately reload after an identity-changing operation.
-- `MarkdownMessage` uses `markdownRenderPlan`: safe text only, incremental parse while streaming, terminal parse after completion. HTML, images, LaTex, audio/video, and other unsafe Markdown plugins remain disabled.
+- `LazyForEach` uses `ChatMessageDataSource`; `message.id` remains domain identity while the render key carries the API-24 presentation revision. A streaming delta updates only the last row (`onDataChange`) and receives a new key so the changed object is rebound, but that active row must remain a lightweight `Text` surface.
+- `MarkdownMessage` uses `markdownRenderPlan`: sanitized plain text while streaming and exactly one full `CJMarkdown` parse after completion. HTML, images, LaTex, audio/video, and other unsafe Markdown plugins remain disabled.
+- The message list stays top-anchored and does not use `stackFromEnd` or `maintainVisibleContentPosition`. `shouldAutoScroll()` returns true only for an explicit send or appended row; a `last`-row delta and the terminal renderer swap grow/reformat in place without a competing programmatic scroll.
 - `SearchSources` renders `searchSourceDisplayItems`, not raw source records. Sources are projected by assistant `messageId`, so restored history displays only citations belonging to that reply.
 - Clipboard/browser calls go through `ChatPlatformAdapter`; every source and Markdown link is revalidated at the final open boundary.
 - Icon-only controls use bounded ArkUI `Row`/`Stack`/`Ellipse` geometry inside their 48vp buttons. Do not use Unicode glyphs or unbounded bare `Path` coordinates: device font fallback and API-24 path space can collapse icons or draw outside the control.
@@ -54,6 +57,8 @@ export struct SearchSources {
 | missing injected runtime | show fixed generic recovery state; do not construct container locally |
 | empty text and no draft image | leave send disabled/no-op |
 | active generation | send button means stop; picker, new session, rename, and delete are unavailable |
+| model or effort changes | combined toolbar label updates from the typed selection; no raw model ID appears |
+| existing conversation opens | messages begin directly below the toolbar/context notice; no duplicate title/date banner consumes transcript height |
 | picker cancelled | preserve draft and show no error toast |
 | fourth image already present | do not launch/accept another image; show limit message |
 | normalization or send-turn persistence fails | show safe error; restore/reload existing normalized draft when applicable |
@@ -67,12 +72,14 @@ export struct SearchSources {
 - Good: `messageRow` passes `sourcesForMessage(this.messageSources, message.id)` into `SearchSources` and delegates opening to `ChatPlatformAdapter`.
 - Good: `AttachmentStrip` gets display-only `AttachmentPreviewItem` values and reports an id through `onRemove`.
 - Good: header, image, send, stop, and chevron icons share rounded 2vp strokes and remain visually centered at the largest system font scale.
+- Good: keep the header quiet with drawer + combined model/effort + new-chat, and spend the reclaimed height on transcript content.
+- Good: on API-24, let live text replace only the lightweight final row while its first-line Y coordinate remains fixed; create native Markdown once when the answer is terminal.
 - Base: suggestion cards update only `this.draft`; they never call `send` or a network API.
-- Bad: `ForEach(messages, ...)` without stable message identity for a streaming transcript, rendering raw Markdown HTML, or holding base64/picker URIs in `@State`.
+- Bad: `ForEach(messages, ...)` without stable message identity, rebuilding `CJMarkdown` for every delta, combining bottom stacking/visible-position maintenance with repeated auto-scroll, rendering raw Markdown HTML, or holding base64/picker URIs in `@State`.
 
 ### 6. Tests Required
 
-- Extend `ChatUiContractCases.ets` for fill-only suggestions, status/effort labels, Markdown safety/terminal parsing, 500-row last-item updates, scroll pin/unread policy, source filtering, and safe source opening.
+- Extend `ChatUiContractCases.ets` for fill-only suggestions, combined model/effort labels, safe status labels, Markdown safety/terminal parsing, 500-row last-item updates, scroll pin/unread policy, source filtering, and safe source opening.
 - Extend `ChatOrchestratorContractCases.ets` for one-active-run behavior, restart/stop, source persistence/reopen, four-image current-message encoding, and persistence-failure draft restoration.
 - Perform an emulator UI smoke for launch, drawer, send/stop, settings route, and `uitest dumpLayout`. A physical-device pass additionally covers picker/camera, dark mode, largest font, reduced motion, and screen-reader order.
 - The physical-device picker pass captures three states: selected draft preview (`1 / 4`), sent user-row thumbnail plus in-place assistant reply, and the same thumbnail after leaving and reopening the session.

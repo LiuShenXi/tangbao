@@ -192,21 +192,26 @@ export async function verifyStreamTransportOrderingStatusCancellationAndCloseRul
   await settle();
   const request = gateway.request;
   assertCondition(request !== undefined && request.listenerOrder === 'headers,data,end,request', 'Listeners must be registered before a single stream request starts.');
+  request!.emitData(sse('{"type":"response.created"}') );
   request!.emitData(sse('{"type":"response.output_text.delta","delta":"A"}') );
+  assertCondition(
+    eventKinds(observer.events) === 'started,textDelta' && observer.events[1].delta === 'A',
+    'A validated Responses lifecycle must forward the actual incoming delta before a delayed HTTP-status promise settles.'
+  );
   request!.emitData(sse('{"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}') );
-  assertCondition(observer.events.length === 0, 'Pre-status bytes must remain bounded and unparsed.');
+  assertCondition(eventKinds(observer.events) === 'started,textDelta', 'Terminal state must remain status-gated while live text stays visible.');
   request!.resolveStatus(200);
   await settle();
-  assertCondition(eventKinds(observer.events) === 'textDelta,usage,completed', 'A successful status must parse queued SSE bytes and complete without DONE.');
+  assertCondition(eventKinds(observer.events) === 'started,textDelta,usage,completed', 'A successful delayed status must release only the already-received terminal event without replaying text.');
   assertCondition(
     request!.destroyCount === 1 && request!.startCount === 1 && !request!.usingCache &&
       request!.connectTimeout === 60_000 && request!.readTimeout === 300_000,
     'A request must be single-use, uncached, allow the provider a bounded 60-second first-header window, and be destroyed once.'
   );
   request!.emitData(sse('{"type":"response.output_text.delta","delta":"late"}') );
-  assertCondition(eventKinds(observer.events) === 'textDelta,usage,completed', 'Late callbacks after completion must be ignored.');
+  assertCondition(eventKinds(observer.events) === 'started,textDelta,usage,completed', 'Late callbacks after completion must be ignored.');
   cancellation.cancel();
-  assertCondition(eventKinds(observer.events) === 'textDelta,usage,completed', 'Cancelling a completed stream must be inert.');
+  assertCondition(eventKinds(observer.events) === 'started,textDelta,usage,completed', 'Cancelling a completed stream must be inert.');
 
   const statusObserver = new FixtureObserver();
   const statusGateway = new FixtureGateway();
@@ -214,6 +219,7 @@ export async function verifyStreamTransportOrderingStatusCancellationAndCloseRul
   await statusTransport.stream(streamInput('assistant-status'), statusObserver);
   await settle();
   statusGateway.request!.emitData(sse('{"type":"response.output_text.delta","delta":"must not parse"}') );
+  assertCondition(statusObserver.events.length === 0, 'An HTTP error body without a validated Responses lifecycle must never release a typed event before its non-2xx status.');
   statusGateway.request!.resolveStatus(401);
   await settle();
   assertCondition(eventKinds(statusObserver.events) === 'failed' && statusObserver.events[0].error!.kind === 'authentication', 'Non-2xx bytes must never be parsed as SSE.');
@@ -256,15 +262,16 @@ export async function verifyStreamTransportOrderingStatusCancellationAndCloseRul
   const endedBeforeStatusTransport = new ResponsesStreamTransport(new FixtureVault(), endedBeforeStatusGateway);
   await endedBeforeStatusTransport.stream(streamInput('assistant-end-before-status'), endedBeforeStatusObserver);
   await settle();
+  endedBeforeStatusGateway.request!.emitData(sse('{"type":"response.created"}'));
   endedBeforeStatusGateway.request!.emitData(sse('{"type":"response.output_text.delta","delta":"before-end"}'));
   endedBeforeStatusGateway.request!.emitEnd();
   endedBeforeStatusGateway.request!.emitData(sse('{"type":"response.output_text.delta","delta":"late-after-end"}'));
   endedBeforeStatusGateway.request!.resolveStatus(200);
   await settle();
   assertCondition(
-    eventKinds(endedBeforeStatusObserver.events) === 'textDelta,failed'
-      && endedBeforeStatusObserver.events[0].delta === 'before-end'
-      && endedBeforeStatusObserver.events[1].error!.kind === 'interrupted'
+    eventKinds(endedBeforeStatusObserver.events) === 'started,textDelta,failed'
+      && endedBeforeStatusObserver.events[1].delta === 'before-end'
+      && endedBeforeStatusObserver.events[2].error!.kind === 'interrupted'
       && endedBeforeStatusGateway.request!.destroyCount === 1,
     'Data received after dataEnd must be ignored even while the HTTP status is pending.'
   );
@@ -310,9 +317,15 @@ export async function verifyStreamTransportHandlesPreStatusBurstsAndFinalTextCom
 
   const request = gateway.request;
   assertCondition(request !== undefined, 'A pre-status burst test requires a started stream request.');
+  request!.emitData(sse('{"type":"response.created"}'));
   for (let index = 0; index < 17; index += 1) {
     request!.emitData(sse('{"type":"response.output_text.delta","delta":"' + index.toString() + '"}'));
   }
+  assertCondition(
+    observer.events.length === 18 && observer.events[0].kind === 'started' && observer.events[1].kind === 'textDelta' &&
+      observer.events[1].delta === '0' && observer.events[17].delta === '16',
+    'A long real SSE burst must reveal each received delta before the delayed status and data-end terminal signals.'
+  );
   request!.emitData(sse('{"type":"response.output_text.done","text":"012345678910111213141516"}'));
   request!.emitEnd();
   request!.resolveStatus(200);
@@ -325,8 +338,29 @@ export async function verifyStreamTransportHandlesPreStatusBurstsAndFinalTextCom
     }
   }
   assertCondition(
-    deltaCount === 17 && observer.events.length === 18 && observer.events[17].kind === 'completed' && request!.destroyCount === 1,
-    'More than sixteen pre-status chunks must stay bounded, retain every delta, and complete after a clean final text signal.'
+    deltaCount === 17 && observer.events.length === 19 && observer.events[18].kind === 'completed' && request!.destroyCount === 1,
+    'More than sixteen pre-status chunks must stream incrementally and complete after a clean final text signal.'
+  );
+}
+
+/** A compatibility stream may omit response.created, but framed pre-status text must never be decoded twice. */
+export async function verifyStreamTransportDoesNotReplayNoLifecycleCompatibilityFrames(): Promise<void> {
+  const observer = new FixtureObserver();
+  const gateway = new FixtureGateway();
+  const transport = new ResponsesStreamTransport(new FixtureVault(), gateway);
+  await transport.stream(streamInput('assistant-no-lifecycle'), observer);
+  await settle();
+
+  gateway.request!.emitData(sse('{"type":"response.output_text.delta","delta":"once"}'));
+  gateway.request!.emitData(sse('{"type":"response.output_text.done","text":"once"}'));
+  gateway.request!.emitEnd();
+  assertCondition(observer.events.length === 0, 'A stream without a lifecycle frame must keep its typed events status-gated.');
+  gateway.request!.resolveStatus(200);
+  await settle();
+
+  assertCondition(
+    eventKinds(observer.events) === 'textDelta,completed' && observer.events[0].delta === 'once' && gateway.request!.destroyCount === 1,
+    'A successful no-lifecycle compatibility stream must release its one real delta exactly once, then complete without replaying framed bytes.'
   );
 }
 
@@ -572,5 +606,6 @@ export const STREAMING_CONTRACT_CASES: Array<StreamingContractCase> = [
   { name: 'decodes lifecycle, reasoning, usage, web sources, citations, and malformed payloads safely', verify: verifyResponsesDecoderLifecycleReasoningUsageSourcesAndSafety },
   { name: 'orders streaming transport listeners, status, cancellation, and close handling', verify: verifyStreamTransportOrderingStatusCancellationAndCloseRules },
   { name: 'handles a realistic pre-status SSE burst and final-text completion', verify: verifyStreamTransportHandlesPreStatusBurstsAndFinalTextCompletion },
+  { name: 'does not replay successful no-lifecycle compatibility frames', verify: verifyStreamTransportDoesNotReplayNoLifecycleCompatibilityFrames },
   { name: 'maps HTTP and NetworkKit failures without provider bodies', verify: verifySafeHttpAndNetworkErrorMapping }
 ];

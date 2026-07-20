@@ -49,7 +49,8 @@ restartAssistant(id: string, input?: ChatSelectionInput): Promise<boolean>
 - `ChatViewState.messageAttachments` is the durable display projection for sent user images. A successful send publishes finalized metadata with the new rows; `openSession()` reloads attachments for every persisted user message before publishing. Clearing the composer draft must never remove the sent-message projection.
 - Search availability is a process-local model capability. For a typed `searchUnsupported` error only, retry once without the tool, clear current sources, mark that model unavailable for the session, and show a typed fallback notice. Authentication, rate limit, and generic invalid requests do not take this path.
 - Live and reopened citation state is typed `SearchSource` records. Persisted/reloaded sources are projected by message id and normalized again before presentation.
-- `ChatMessageDataSource` keeps `message.id` as domain identity but uses a render key that also includes status, update time, and text length. HarmonyOS `LazyForEach` retains a child when its generated key is unchanged; the changing render key rebuilds only the updated assistant row so `CJMarkdown` cannot remain stuck on its initial empty placeholder.
+- `ChatMessageDataSource` keeps `message.id` as domain identity but uses a render key that also includes status, update time, and text length. API-24 `LazyForEach` does not reliably rebind the changed message object when that key stays unchanged, so the updated last row still needs a new presentation key. While streaming, that rebuilt row must use lightweight native `Text`; creating `CJMarkdown` per delta causes visible flicker and repeated full-row measurement. `CJMarkdown` is created once after terminal status for the final parse.
+- The transcript list is top-anchored. Do not combine `stackFromEnd`, `maintainVisibleContentPosition`, and repeated `scrollEdge(Edge.Bottom)` calls for `last`-row changes: those mechanisms compete while the active row grows and move the whole conversation by hundreds of pixels. Auto-scroll is limited to an explicit user send or an appended message row; text deltas grow in place, and the streaming-to-terminal renderer swap never triggers auto-scroll.
 
 ### 4. Validation & Error Matrix
 
@@ -66,7 +67,7 @@ restartAssistant(id: string, input?: ChatSelectionInput): Promise<boolean>
 | authentication/generic invalid request | terminal failed with `retryable: false` | actionable copy; no retry button and direct restart returns `false` |
 | completion while final RDB transaction is delayed | active run remains gated | no stale reload/next send; publish idle only after finalization |
 | final RDB transaction throws | recover flushed row as interrupted | keep answer visible, show local-save failure, and reopen/retry from durable text |
-| assistant text/status changes under the same message id | last-row `onDataChange` plus a new render key | rebuild that Markdown row immediately; no session switch required |
+| assistant text/status changes under the same message id | last-row `onDataChange` plus a new render key | rebuild only the lightweight streaming row; keep its top position fixed and defer native Markdown until terminal status |
 | session rename/delete during stream | `false` / management unavailable | no competing session mutation |
 
 ### 5. Good / Base / Bad
@@ -79,7 +80,7 @@ restartAssistant(id: string, input?: ChatSelectionInput): Promise<boolean>
 ### 6. Tests Required
 
 - `ChatOrchestratorContractCases.ets` must cover start, every model/effort snapshot, coalesced publish/checkpoint, stop, typed retryability, regenerate, double-send rejection, delayed-terminal-persistence gating, failed-terminal-persistence recovery, interruption/late events, and idle session management.
-- `ChatUiContractCases.ets` must prove message identity remains stable while an updated final row receives a different render key; API-24 emulator acceptance must additionally confirm two real assistant replies appear without switching sessions.
+- `ChatUiContractCases.ets` must prove message identity remains stable while an updated final row receives a different render key, streaming selects plain text, final status selects Markdown, and `last`-row updates do not request auto-scroll. API-24 emulator acceptance must additionally confirm real assistant text grows before completion without moving the answer's first-line Y position.
 - For media, cover current-draft-only image encoding, a four-image request, retry without file duplication, and draft restore after local persistence failure.
 - For sent-image presentation, assert the immediate snapshot contains the finalized attachment and a reopened session reloads the same message-id projection. Device acceptance must use the real PhotoViewPicker, then send and reopen the session to confirm the thumbnail remains.
 - For search, cover no invented activity for ordinary answers, persisted source/tool records, one typed fallback, and non-fallback auth/rate/general invalid failures.

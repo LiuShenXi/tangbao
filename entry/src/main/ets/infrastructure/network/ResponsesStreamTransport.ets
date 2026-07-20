@@ -18,8 +18,10 @@ export const STREAM_CONNECT_TIMEOUT_MS: number = 60_000;
 export const STREAM_READ_TIMEOUT_MS: number = 300_000;
 /**
  * NetworkKit can deliver a substantial part of an SSE response before its
- * requestInStream status promise settles. Keep that data bounded, but allow a
- * normal reasoning/search response to reach the status boundary intact.
+ * requestInStream status promise settles. In particular, some devices do not
+ * resolve that promise until dataEnd. Once a Responses lifecycle frame has
+ * validated the stream, decode its live events immediately; keep only an
+ * unvalidated prefix bounded for HTTP-error classification.
  */
 export const MAX_PRE_STATUS_CHUNKS: number = 2_048;
 export const MAX_PRE_STATUS_BYTES: number = 8 * 1024 * 1024;
@@ -172,6 +174,12 @@ class StreamingRun implements RequestCancellation {
   private status: number | undefined = undefined;
   private ended: boolean = false;
   private outputTextDone: boolean = false;
+  /** A real Responses lifecycle event permits live SSE events before the delayed status promise settles. */
+  private providerLifecycleValidated: boolean = false;
+  /** Terminal-frame events remain status-gated so final usage/completion cannot reach UI before a 2xx status. */
+  private readonly deferredStatusEvents: Array<ResponseStreamEvent> = [];
+  /** Compatibility fallback for a successful stream that omits response.created. */
+  private readonly unvalidatedEvents: Array<ResponseStreamEvent> = [];
   private queuedBytes: number = 0;
   private queuedChunks: Array<ArrayBuffer> = [];
 
@@ -221,7 +229,7 @@ class StreamingRun implements RequestCancellation {
       return;
     }
     if (this.status === undefined) {
-      this.queue(chunk);
+      this.receiveBeforeStatus(chunk);
       return;
     }
     if (isSuccessfulStatus(this.status)) {
@@ -250,13 +258,26 @@ class StreamingRun implements RequestCancellation {
       this.fail(providerError === undefined ? mapHttpStatus(status) : providerError);
       return;
     }
-    const queued = this.queuedChunks;
     this.clearQueue();
-    for (let index = 0; index < queued.length; index += 1) {
-      if (this.cancelled || this.terminal) {
-        return;
+    if (!this.providerLifecycleValidated) {
+      // No response.created arrived, so this is a successful compatibility
+      // stream. Its safe typed events may now be released in their original
+      // order after the status is confirmed.
+      for (let index = 0; index < this.unvalidatedEvents.length; index += 1) {
+        this.emit(this.unvalidatedEvents[index]);
+        if (this.cancelled || this.terminal) {
+          return;
+        }
       }
-      this.decodeFrames(this.framer.push(queued[index]));
+      this.unvalidatedEvents.length = 0;
+    } else {
+      for (let index = 0; index < this.deferredStatusEvents.length; index += 1) {
+        this.emit(this.deferredStatusEvents[index]);
+        if (this.cancelled || this.terminal) {
+          return;
+        }
+      }
+      this.deferredStatusEvents.length = 0;
     }
     if (this.ended && !this.terminal) {
       this.finishOpenStream();
@@ -282,6 +303,68 @@ class StreamingRun implements RequestCancellation {
     }
     this.queuedChunks.push(copy);
     this.queuedBytes = nextBytes;
+  }
+
+  /**
+   * `requestInStream()` can yield its HTTP status after the complete body on
+   * API-23/24 devices. Waiting for that promise turns a real SSE reply into a
+   * final-only answer. A `response.created`/`response.in_progress` frame is a
+   * protocol-level confirmation that subsequent frames belong to Responses;
+   * those non-terminal events are safe to forward immediately. Raw/error
+   * prefixes stay buffered until the status is known and never reach UI.
+   */
+  private receiveBeforeStatus(chunk: ArrayBuffer): void {
+    if (!this.providerLifecycleValidated) {
+      this.queue(chunk);
+    }
+    this.decodeUnconfirmedFrames(this.framer.push(chunk));
+  }
+
+  private decodeUnconfirmedFrames(frames: Array<SseFrame>): void {
+    for (let index = 0; index < frames.length; index += 1) {
+      if (this.cancelled || this.terminal) {
+        return;
+      }
+      const frame = frames[index];
+      if (frame.done) {
+        continue;
+      }
+      const decoded = this.decoder.decode(frame.data, frame.eventName);
+      if (decoded.outputTextDone === true) {
+        this.outputTextDone = true;
+      }
+      this.reportUnknownType(decoded.unknownType);
+      let terminalFrame = false;
+      for (let eventIndex = 0; eventIndex < decoded.events.length; eventIndex += 1) {
+        const event = decoded.events[eventIndex];
+        if (event.kind === 'completed' || event.kind === 'failed') {
+          terminalFrame = true;
+          break;
+        }
+      }
+      for (let eventIndex = 0; eventIndex < decoded.events.length; eventIndex += 1) {
+        const event = decoded.events[eventIndex];
+        if (event.kind === 'started') {
+          this.providerLifecycleValidated = true;
+          this.unvalidatedEvents.length = 0;
+          this.clearQueue();
+          this.emit(event);
+          continue;
+        }
+        if (!this.providerLifecycleValidated) {
+          this.unvalidatedEvents.push(event);
+          continue;
+        }
+        if (terminalFrame) {
+          this.deferredStatusEvents.push(event);
+          continue;
+        }
+        this.emit(event);
+        if (this.cancelled || this.terminal) {
+          return;
+        }
+      }
+    }
   }
 
   /** Error bodies are classified in memory only, before their byte buffer is cleared. */
@@ -311,22 +394,27 @@ class StreamingRun implements RequestCancellation {
       if (decoded.outputTextDone === true) {
         this.outputTextDone = true;
       }
-      if (decoded.unknownType !== undefined && this.unknownReporter !== undefined) {
-        // Unknown provider events are compatibility information only. A
-        // diagnostic sink must never turn one into a chat-stream failure.
-        try {
-          this.unknownReporter.onUnknownEventType(decoded.unknownType);
-        } catch (_error) {
-          // Deliberately ignore reporter failures: raw payloads are never
-          // surfaced and the compatible event stream can continue safely.
-        }
-      }
+      this.reportUnknownType(decoded.unknownType);
       for (let eventIndex = 0; eventIndex < decoded.events.length; eventIndex += 1) {
         this.emit(decoded.events[eventIndex]);
         if (this.cancelled || this.terminal) {
           return;
         }
       }
+    }
+  }
+
+  private reportUnknownType(type: string | undefined): void {
+    if (type === undefined || this.unknownReporter === undefined) {
+      return;
+    }
+    // Unknown provider events are compatibility information only. A
+    // diagnostic sink must never turn one into a chat-stream failure.
+    try {
+      this.unknownReporter.onUnknownEventType(type);
+    } catch (_error) {
+      // Deliberately ignore reporter failures: raw payloads are never
+      // surfaced and the compatible event stream can continue safely.
     }
   }
 
