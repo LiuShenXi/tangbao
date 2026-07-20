@@ -27,17 +27,42 @@ class FakePersistenceGateway implements PersistenceGateway {
   readonly executed: Array<string> = [];
   readonly transactionEvents: Array<string> = [];
   schemaVersion = 0;
+  private readonly partialColumns: Map<string, Set<string>> = new Map<string, Set<string>>();
   attachmentRows: Array<PersistenceRow> = [];
   cleanupRows: Array<PersistenceRow> = [];
   finalMessageExists = true;
   streamingCount = 0;
   failNextExecute = false;
 
+  seedColumn(table: string, column: string): void {
+    let columns = this.partialColumns.get(table);
+    if (columns === undefined) {
+      columns = new Set<string>();
+      this.partialColumns.set(table, columns);
+    }
+    columns.add(column);
+  }
+
   async execute(sql: string, _args?: Array<SqlValue>): Promise<void> {
     this.executed.push(sql);
     if (this.failNextExecute) {
       this.failNextExecute = false;
       throw new Error('fixture-only database failure');
+    }
+    if (sql === SCHEMA_V2_SQL[0]) {
+      this.seedColumn('messages', 'stream_owner');
+    }
+    if (sql === SCHEMA_V3_SQL[0]) {
+      this.seedColumn('attachments', 'thumbnail_path');
+    }
+    if (sql === SCHEMA_V3_SQL[1]) {
+      this.seedColumn('attachments', 'width');
+    }
+    if (sql === SCHEMA_V3_SQL[2]) {
+      this.seedColumn('attachments', 'height');
+    }
+    if (sql === SCHEMA_V3_SQL[3]) {
+      this.seedColumn('attachments', 'byte_size');
     }
   }
 
@@ -46,6 +71,21 @@ class FakePersistenceGateway implements PersistenceGateway {
       const row = new Map<string, SqlValue>();
       row.set('user_version', this.schemaVersion);
       return [row];
+    }
+    if (sql === 'PRAGMA table_info(messages)' || sql === 'PRAGMA table_info(attachments)') {
+      const table = sql === 'PRAGMA table_info(messages)' ? 'messages' : 'attachments';
+      const result: Array<PersistenceRow> = [];
+      const candidates = table === 'messages'
+        ? ['stream_owner']
+        : ['thumbnail_path', 'width', 'height', 'byte_size'];
+      for (let index = 0; index < candidates.length; index += 1) {
+        if (this.hasColumn(table, candidates[index])) {
+          const row = new Map<string, SqlValue>();
+          row.set('name', candidates[index]);
+          result.push(row);
+        }
+      }
+      return result;
     }
     if (sql.indexOf('SELECT normalized_path, thumbnail_path FROM attachments') === 0) {
       return this.attachmentRows;
@@ -67,6 +107,16 @@ class FakePersistenceGateway implements PersistenceGateway {
       return [row];
     }
     return [];
+  }
+
+  private hasColumn(table: string, column: string): boolean {
+    if (this.partialColumns.get(table)?.has(column) === true) {
+      return true;
+    }
+    if (table === 'messages') {
+      return column === 'stream_owner' && this.schemaVersion >= 2;
+    }
+    return this.schemaVersion >= 3;
   }
 
   async write<T>(operation: () => Promise<T>): Promise<T> {
@@ -157,21 +207,19 @@ export async function verifySchemaMigrationIsVersionedAndIdempotent(): Promise<v
   assertCondition(database.executed.some((sql: string): boolean => sql.indexOf('attachment_cleanup') >= 0), 'Schema must include durable attachment cleanup.');
   assertCondition(!database.executed.some((sql: string): boolean => sql.toLowerCase().indexOf('api_key') >= 0), 'Schema must never declare a credential column.');
 
-  database.schemaVersion = 1;
-  database.executed.length = 0;
-  database.transactionEvents.length = 0;
-  await migrateTangbaoSchema(database);
+  const versionOne = new FakePersistenceGateway();
+  versionOne.schemaVersion = 1;
+  await migrateTangbaoSchema(versionOne);
   assertCondition(
-    database.executed.length === SCHEMA_V2_SQL.length + SCHEMA_V3_SQL.length + 1 && database.transactionEvents[0] === 'begin' && database.transactionEvents[1] === 'commit',
+    versionOne.executed.length === SCHEMA_V2_SQL.length + SCHEMA_V3_SQL.length + 1 && versionOne.transactionEvents[0] === 'begin' && versionOne.transactionEvents[1] === 'commit',
     'v1 open must add v2/v3 columns without recreating data.'
   );
 
-  database.schemaVersion = 2;
-  database.executed.length = 0;
-  database.transactionEvents.length = 0;
-  await migrateTangbaoSchema(database);
+  const versionTwo = new FakePersistenceGateway();
+  versionTwo.schemaVersion = 2;
+  await migrateTangbaoSchema(versionTwo);
   assertCondition(
-    database.executed.length === SCHEMA_V3_SQL.length + 1 && database.transactionEvents[0] === 'begin' && database.transactionEvents[1] === 'commit',
+    versionTwo.executed.length === SCHEMA_V3_SQL.length + 1 && versionTwo.transactionEvents[0] === 'begin' && versionTwo.transactionEvents[1] === 'commit',
     'v2 open must add thumbnail, width, height, and byte-size metadata without rebuilding attachment rows.'
   );
 }
@@ -187,6 +235,24 @@ export async function verifySchemaRollbackLeavesNoCommit(): Promise<void> {
     return;
   }
   throw new Error('Migration failure should have been observable.');
+}
+
+export async function verifySchemaRepairsVersionZeroPartialColumnMigration(): Promise<void> {
+  const database = new FakePersistenceGateway();
+  database.seedColumn('messages', 'stream_owner');
+  database.seedColumn('attachments', 'thumbnail_path');
+  database.seedColumn('attachments', 'width');
+  await migrateTangbaoSchema(database);
+  assertCondition(
+    database.executed.indexOf(SCHEMA_V2_SQL[0]) < 0 && database.executed.indexOf(SCHEMA_V3_SQL[0]) < 0 &&
+      database.executed.indexOf(SCHEMA_V3_SQL[1]) < 0 && database.executed.indexOf(SCHEMA_V3_SQL[2]) >= 0 &&
+      database.executed.indexOf(SCHEMA_V3_SQL[3]) >= 0,
+    'A user_version zero database with pre-existing v2/v3 columns must add only the missing columns.'
+  );
+  assertCondition(
+    database.transactionEvents.indexOf('commit') >= 0 && database.executed.indexOf('PRAGMA user_version = 3') >= 0,
+    'A repaired partial migration must commit and advance its schema version only after all missing columns exist.'
+  );
 }
 
 export function verifyTypedRowsRoundTripAndRejectMalformedRows(): void {
@@ -427,6 +493,7 @@ export interface PersistenceContractCase {
 
 export const PERSISTENCE_CONTRACT_CASES: Array<PersistenceContractCase> = [
   { name: 'migrates schema v0/v1/v2 to attachment metadata v3 without credential columns', verify: verifySchemaMigrationIsVersionedAndIdempotent },
+  { name: 'repairs a version-zero database with partially added v2/v3 columns', verify: verifySchemaRepairsVersionZeroPartialColumnMigration },
   { name: 'rolls back failed schema migration', verify: verifySchemaRollbackLeavesNoCommit },
   { name: 'maps typed rows and rejects malformed persisted data', verify: verifyTypedRowsRoundTripAndRejectMalformedRows },
   { name: 'rejects unsafe attachment cache paths', verify: verifyAttachmentPathPolicyRejectsEscapesAndUris },

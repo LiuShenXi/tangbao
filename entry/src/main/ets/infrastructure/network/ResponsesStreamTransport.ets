@@ -1,4 +1,5 @@
 import { util } from '@kit.ArkTS';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { ChatMessage, ResponseStreamEvent } from '../../domain/chat/ChatEntities';
 import { AppError, appError } from '../../domain/common/AppError';
 import { ModelSelection } from '../../domain/model/ModelProfile';
@@ -12,10 +13,18 @@ import {
 import { ResponsesEventDecoder } from './ResponsesEventDecoder';
 import { SseFrame, Utf8SseDecoder } from './Utf8SseDecoder';
 
-export const STREAM_CONNECT_TIMEOUT_MS: number = 20_000;
-export const STREAM_READ_TIMEOUT_MS: number = 120_000;
-export const MAX_PRE_STATUS_CHUNKS: number = 16;
-export const MAX_PRE_STATUS_BYTES: number = 256 * 1024;
+/** The compatible provider may not send response headers until model work begins. */
+export const STREAM_CONNECT_TIMEOUT_MS: number = 60_000;
+export const STREAM_READ_TIMEOUT_MS: number = 300_000;
+/**
+ * NetworkKit can deliver a substantial part of an SSE response before its
+ * requestInStream status promise settles. Keep that data bounded, but allow a
+ * normal reasoning/search response to reach the status boundary intact.
+ */
+export const MAX_PRE_STATUS_CHUNKS: number = 2_048;
+export const MAX_PRE_STATUS_BYTES: number = 8 * 1024 * 1024;
+const NETWORK_LOG_DOMAIN: number = 0x5442;
+const NETWORK_LOG_TAG: string = 'TangbaoNetwork';
 
 /** Raw request data exists only while this method is executing. */
 export interface HttpStreamStart {
@@ -81,6 +90,7 @@ export class ResponsesStreamTransport {
     const result = this.requestBuilder.build(toBuildInput(input));
     const run = new StreamingRun(observer, new ResponsesEventDecoder(input.assistantMessageId), this.unknownReporter);
     if (result.error !== undefined) {
+      hilog.warn(NETWORK_LOG_DOMAIN, NETWORK_LOG_TAG, 'stage=request_build code=%{public}s', result.error.code ?? 'unknown');
       run.fail(result.error);
       return run;
     }
@@ -109,6 +119,7 @@ export class ResponsesStreamTransport {
       request.onHeadersReceive(() => run.headersReceived());
       request.onDataReceive((chunk: ArrayBuffer): void => run.receive(chunk));
       request.onDataEnd((): void => run.end());
+      hilog.info(NETWORK_LOG_DOMAIN, NETWORK_LOG_TAG, 'stage=request_start');
 
       let authorization = 'Bearer ' + credential;
       const statusPromise = request.requestInStream({
@@ -122,8 +133,15 @@ export class ResponsesStreamTransport {
       authorization = '';
       credential = undefined;
       const status = await statusPromise;
+      hilog.info(NETWORK_LOG_DOMAIN, NETWORK_LOG_TAG, 'stage=http_status code=%{public}d', status);
       run.statusReceived(status);
     } catch (error) {
+      hilog.warn(
+        NETWORK_LOG_DOMAIN,
+        NETWORK_LOG_TAG,
+        'stage=request_start_failed code=%{public}s',
+        numericErrorCode(error)?.toString() ?? 'unknown'
+      );
       run.fail(mapStreamFailure(error));
     } finally {
       credential = undefined;
@@ -153,6 +171,7 @@ class StreamingRun implements RequestCancellation {
   private terminal: boolean = false;
   private status: number | undefined = undefined;
   private ended: boolean = false;
+  private outputTextDone: boolean = false;
   private queuedBytes: number = 0;
   private queuedChunks: Array<ArrayBuffer> = [];
 
@@ -289,6 +308,9 @@ class StreamingRun implements RequestCancellation {
         continue;
       }
       const decoded = this.decoder.decode(frame.data, frame.eventName);
+      if (decoded.outputTextDone === true) {
+        this.outputTextDone = true;
+      }
       if (decoded.unknownType !== undefined && this.unknownReporter !== undefined) {
         // Unknown provider events are compatibility information only. A
         // diagnostic sink must never turn one into a chat-stream failure.
@@ -327,6 +349,14 @@ class StreamingRun implements RequestCancellation {
   private finishOpenStream(): void {
     this.decodeFrames(this.framer.finish());
     if (!this.cancelled && !this.terminal) {
+      // Some NetworkKit/device combinations have delivered a fully confirmed
+      // output_text.done frame but not the trailing response.completed frame
+      // before closing the otherwise successful 2xx response. The former is
+      // a typed terminal text signal, unlike an optional [DONE] sentinel.
+      if (this.outputTextDone) {
+        this.emit({ kind: 'completed' });
+        return;
+      }
       this.fail(appError('interrupted', 'The connection ended before the response completed.', true, 'stream_closed_early'));
     }
   }
@@ -363,17 +393,20 @@ export function mapHttpStatus(status: number): AppError {
   if (status === 429) {
     return appError('rateLimited', 'The service is busy. Please retry shortly.', true, 'http_429');
   }
+  if (status === 413) {
+    return appError('invalidRequest', 'The image request is too large.', false, 'http_413');
+  }
   if (status === 400 || status === 404 || status === 405 || status === 415 || status === 422) {
     return appError('invalidRequest', 'The service rejected this request.', false, 'http_' + status.toString());
   }
   if (status >= 500 && status <= 599) {
     return appError('networkUnavailable', 'The service is temporarily unavailable. Please retry.', true, 'http_' + status.toString());
   }
-  return appError('networkUnavailable', 'The request could not be completed.', true, 'http_' + status.toString());
+  return appError('unknown', 'The request could not be completed.', true, 'http_' + status.toString());
 }
 
-interface CodedNetworkFailure extends Error {
-  code?: number;
+interface CodedNetworkFailure {
+  code?: number | string;
 }
 
 export function mapStreamFailure(error: Object): AppError {
@@ -387,15 +420,35 @@ export function mapStreamFailure(error: Object): AppError {
   if (code === 401 || code === 2300001 || code === 2300003 || code === 2300997) {
     return appError('invalidRequest', 'The request configuration is invalid.', false, 'network_invalid');
   }
-  if (code === 2300998 || code === 2300005 || code === 2300006 || code === 2300007 || code === 2300052) {
+  if (code === 2300063) {
+    return appError('invalidRequest', 'The image request is too large.', false, 'request_body_too_large');
+  }
+  if (code === 2300027) {
+    return appError('invalidRequest', 'The image request exceeds the device memory limit.', false, 'request_memory_limit');
+  }
+  if (code === 2300026) {
+    return appError('invalidRequest', 'The request data could not be read.', false, 'request_data_unavailable');
+  }
+  if (code === 2300025 || code === 2300018 || code === 2300055 || code === 2300056) {
+    return appError('networkUnavailable', 'The request upload was interrupted. Please retry.', true, 'network_upload_failed');
+  }
+  if (code === 2300052) {
+    return appError('networkUnavailable', 'The server returned no response.', true, 'server_no_response');
+  }
+  if (code === 2300998 || code === 2300005 || code === 2300006 || code === 2300007) {
     return appError('networkUnavailable', 'Unable to reach the service. Check the network and address.', true, 'network_unavailable');
   }
-  return appError('networkUnavailable', 'The connection could not be completed. Please retry.', true, 'network_failure');
+  return appError('unknown', 'The connection could not be completed. Please retry.', true, 'request_start_unknown');
 }
 
 function numericErrorCode(error: Object): number | undefined {
-  if (!(error instanceof Error)) {
-    return undefined;
+  const rawCode = (error as CodedNetworkFailure).code;
+  if (typeof rawCode === 'number' && Number.isInteger(rawCode)) {
+    return rawCode;
   }
-  return (error as CodedNetworkFailure).code;
+  if (typeof rawCode === 'string' && /^\d+$/.test(rawCode)) {
+    const parsed = Number(rawCode);
+    return Number.isInteger(parsed) ? parsed : undefined;
+  }
+  return undefined;
 }

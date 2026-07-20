@@ -16,8 +16,12 @@ import {
 } from '../../domain/ports/ChatPorts';
 import { initialRequestState, RequestAction, RequestState } from '../../domain/request/RequestState';
 import { DraftCheckpointController } from '../../infrastructure/persistence/DraftCheckpointController';
+import { PersistenceFailure } from '../../infrastructure/persistence/PersistenceContracts';
+import { PreferencesFailure } from '../../infrastructure/preferences/PreferencePolicy';
+import { ConfigurationFailure } from '../configuration/ConfigurationContracts';
 import { ComposerAttachmentDraftPort, FinalizedAttachmentDraft } from '../media/AttachmentDraftService';
 import { MediaAcquisitionResult } from '../media/MediaAcquisitionService';
+import { MediaFailure } from '../../domain/media/MediaPolicies';
 
 export const CHAT_UI_UPDATE_DELAY_MS: number = 50;
 
@@ -42,6 +46,8 @@ export interface ChatViewState {
   session?: ChatSession;
   messages: Array<ChatMessage>;
   request: RequestState;
+  /** Persisted normalized attachment metadata projected by user message id. */
+  messageAttachments: Array<Attachment>;
   /** Typed source records projected by message id for both live and reopened replies. */
   messageSources: Array<SearchSource>;
   selection?: ModelSelection;
@@ -243,11 +249,13 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         return false;
       }
       const messages = await this.repository.listMessages(sessionId);
+      const attachments = await this.loadMessageAttachments(messages);
       await this.discardComposerDraft();
       this.state = {
         session: loaded,
         messages: messages,
         request: initialRequestState(),
+        messageAttachments: attachments,
         messageSources: await this.repository.listSearchSources(messageIds(messages)),
         selection: selection,
         contextTruncated: false
@@ -268,6 +276,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       this.state = {
         messages: [],
         request: initialRequestState(),
+        messageAttachments: [],
         messageSources: [],
         selection: selection,
         contextTruncated: false
@@ -311,6 +320,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
           session: renamed,
           messages: this.state.messages.slice(),
           request: this.state.request,
+          messageAttachments: this.state.messageAttachments.slice(),
           messageSources: this.state.messageSources.slice(),
           selection: this.state.selection,
           contextTruncated: this.state.contextTruncated
@@ -335,6 +345,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         session: this.state.session,
         messages: this.state.messages.slice(),
         request: this.state.request,
+        messageAttachments: this.state.messageAttachments.slice(),
         messageSources: this.state.messageSources.slice(),
         selection: selection,
         contextTruncated: this.state.contextTruncated
@@ -350,74 +361,80 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       if (this.activeRun !== undefined || (input.text.trim().length === 0 && !hasDraftAttachments)) {
         return false;
       }
-      const settings = await this.settings.load();
-      const existing = input.sessionId === undefined
-        ? this.state.session
-        : await this.repository.getSession(input.sessionId);
-      if (input.sessionId !== undefined && existing === undefined) {
-        return false;
-      }
-      const requestedKind = input.modelKind === undefined
-        ? (this.state.selection === undefined ? (existing === undefined ? settings.lastModelKind : existing.modelKind) : this.state.selection.profile.kind)
-        : input.modelKind;
-      const selection = selectionFor(settings, requestedKind, input.effort === undefined ? this.state.selection?.effort : input.effort);
-      if (selection === undefined) {
-        return false;
-      }
-      await this.settings.saveSelection(selection);
-
-      const now = this.clock.now();
-      const newSessionId = this.draftSessionId === undefined ? this.ids.next() : this.draftSessionId;
-      const session = existing === undefined
-        ? newSession(newSessionId, input.text, selection.profile.kind, now)
-        : touchSession(existing, selection.profile.kind, now);
-      const persistedMessages = existing === undefined ? [] : await this.repository.listMessages(session.id);
-      const user = userMessage(this.ids.next(), session.id, input.text, now);
-      const assistant = streamingAssistant(this.ids.next(), session.id, selection, now);
-      const ownerId = this.ids.next();
-      const history = selectRecentConversationTurns(persistedMessages);
       let finalized: FinalizedAttachmentDraft | undefined = undefined;
-      if (hasDraftAttachments) {
-        if (this.media === undefined || this.draftSessionId !== session.id) {
+      try {
+        const settings = await this.settings.load();
+        const existing = input.sessionId === undefined
+          ? this.state.session
+          : await this.repository.getSession(input.sessionId);
+        if (input.sessionId !== undefined && existing === undefined) {
+          this.failPreNetwork(new PersistenceFailure('storage_failure'));
           return false;
         }
-        finalized = this.media.draft.finalize(user.id);
-      }
-      const attachments = finalized === undefined ? [] : finalized.attachments;
-      try {
+        const requestedKind = input.modelKind === undefined
+          ? (this.state.selection === undefined ? (existing === undefined ? settings.lastModelKind : existing.modelKind) : this.state.selection.profile.kind)
+          : input.modelKind;
+        const selection = selectionFor(settings, requestedKind, input.effort === undefined ? this.state.selection?.effort : input.effort);
+        if (selection === undefined) {
+          this.failPreNetwork(new ConfigurationFailure('invalid_draft'));
+          return false;
+        }
+        await this.settings.saveSelection(selection);
+
+        const now = this.clock.now();
+        const newSessionId = this.draftSessionId === undefined ? this.ids.next() : this.draftSessionId;
+        const session = existing === undefined
+          ? newSession(newSessionId, input.text, selection.profile.kind, now)
+          : touchSession(existing, selection.profile.kind, now);
+        const persistedMessages = existing === undefined ? [] : await this.repository.listMessages(session.id);
+        const persistedAttachments = existing === undefined ? [] : await this.loadMessageAttachments(persistedMessages);
+        const user = userMessage(this.ids.next(), session.id, input.text, now);
+        const assistant = streamingAssistant(this.ids.next(), session.id, selection, now);
+        const ownerId = this.ids.next();
+        const history = selectRecentConversationTurns(persistedMessages);
+        if (hasDraftAttachments) {
+          if (this.media === undefined || this.draftSessionId !== session.id) {
+            this.failPreNetwork(new MediaFailure('media_unavailable'));
+            return false;
+          }
+          finalized = this.media.draft.finalize(user.id);
+        }
+        const attachments = finalized === undefined ? [] : finalized.attachments;
         await this.repository.createStreamingTurn(session, user, assistant, attachments, ownerId);
-      } catch (_) {
+        if (finalized !== undefined) {
+          this.draftSessionId = undefined;
+        }
+        const run = makeRun(
+          this.ids.next(), ownerId, settings.baseUrl, session, user, assistant, selection, history, attachments,
+          this.webSearchEnabledFor(selection.profile.kind)
+        );
+        if (!run.webSearchEnabled) {
+          this.markSearchUnavailable(run);
+        }
+        this.activeRun = run;
+        this.state = {
+          session: session,
+          messages: persistedMessages.concat([user, assistant]),
+          request: reduceRequestState(initialRequestState(), {
+            kind: 'start', requestId: run.id, searchUnavailable: !run.webSearchEnabled
+          }),
+          messageAttachments: persistedAttachments.concat(attachments),
+          messageSources: this.state.messageSources.slice(),
+          selection: selection,
+          contextTruncated: history.length < persistedMessages.length
+        };
+        this.publish(true);
+        void this.beginNetwork(run);
+        return true;
+      } catch (error) {
         if (finalized !== undefined && this.media !== undefined) {
           try {
             await this.media.draft.restore(finalized);
           } catch (_) {}
         }
+        this.failPreNetwork(error);
         return false;
       }
-      if (finalized !== undefined) {
-        this.draftSessionId = undefined;
-      }
-      const run = makeRun(
-        this.ids.next(), ownerId, settings.baseUrl, session, user, assistant, selection, history, attachments,
-        this.webSearchEnabledFor(selection.profile.kind)
-      );
-      if (!run.webSearchEnabled) {
-        this.markSearchUnavailable(run);
-      }
-      this.activeRun = run;
-      this.state = {
-        session: session,
-        messages: persistedMessages.concat([user, assistant]),
-        request: reduceRequestState(initialRequestState(), {
-          kind: 'start', requestId: run.id, searchUnavailable: !run.webSearchEnabled
-        }),
-        messageSources: this.state.messageSources.slice(),
-        selection: selection,
-        contextTruncated: history.length < persistedMessages.length
-      };
-      this.publish(true);
-      void this.beginNetwork(run);
-      return true;
     });
   }
 
@@ -432,7 +449,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         return false;
       }
       const previousAssistant = this.state.messages[assistantIndex];
-      if (!canRestartMessage(previousAssistant)) {
+      if (!canRestartMessage(previousAssistant, this.currentFailureFor(previousAssistant))) {
         return false;
       }
       const previousUser = previousUserFor(this.state.messages, assistantIndex, previousAssistant.sessionId);
@@ -473,6 +490,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         request: reduceRequestState(this.state.request, {
           kind: 'retry', requestId: run.id, searchUnavailable: !run.webSearchEnabled
         }),
+        messageAttachments: this.state.messageAttachments.slice(),
         messageSources: withoutSourcesForMessage(this.state.messageSources, assistant.id),
         selection: selection,
         contextTruncated: history.length < excludingTurn(this.state.messages, previousUser.id, previousAssistant.id).length
@@ -618,16 +636,13 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         }
         return;
       case 'completed':
-        this.dispatch(run, { kind: 'completed', requestId: run.id });
         await this.finishRun(run, 'completed', undefined, true);
         return;
       case 'cancelled':
-        this.dispatch(run, { kind: 'cancelled', requestId: run.id });
         await this.finishRun(run, 'cancelled', undefined, true);
         return;
       case 'failed':
         if (event.error !== undefined && event.error.kind === 'interrupted') {
-          this.dispatch(run, { kind: 'interrupted', requestId: run.id, error: event.error });
           await this.finishRun(run, 'interrupted', event.error, true);
         } else {
           const error = event.error === undefined
@@ -637,7 +652,6 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
             await this.retryWithoutSearch(run);
             return;
           }
-          this.dispatch(run, { kind: 'failed', requestId: run.id, error: error });
           await this.finishRun(run, 'failed', error, true);
         }
         return;
@@ -654,11 +668,34 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       session: this.state.session,
       messages: this.state.messages.slice(),
       request: reduceRequestState(this.state.request, action),
+      messageAttachments: this.state.messageAttachments.slice(),
       messageSources: this.state.messageSources.slice(),
       selection: this.state.selection,
       contextTruncated: this.state.contextTruncated
     };
     this.publish(false);
+  }
+
+  /**
+   * A local configuration/media/persistence failure occurs before a turn is
+   * committed and before any network request exists. Still publish a typed
+   * failed request so the composer can retain its draft and show recovery copy.
+   */
+  private failPreNetwork(error: Object): void {
+    const requestId = this.ids.next();
+    const prepared = reduceRequestState(initialRequestState(), { kind: 'start', requestId: requestId });
+    this.state = {
+      session: this.state.session,
+      messages: this.state.messages.slice(),
+      request: reduceRequestState(prepared, {
+        kind: 'failed', requestId: requestId, error: preNetworkError(error)
+      }),
+      messageAttachments: this.state.messageAttachments.slice(),
+      messageSources: this.state.messageSources.slice(),
+      selection: this.state.selection,
+      contextTruncated: this.state.contextTruncated
+    };
+    this.publish(true);
   }
 
   private startSearchActivity(run: ActiveRun, action?: SearchAction, query?: string): void {
@@ -769,19 +806,15 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
     if (run.finishing) {
       return;
     }
-    this.state = {
-      session: this.state.session,
-      messages: this.state.messages.slice(),
-      request: reduceRequestState(this.state.request, terminalAction(run.id, status, error)),
-      messageSources: this.state.messageSources.slice(),
-      selection: this.state.selection,
-      contextTruncated: this.state.contextTruncated
-    };
+    // A queued streaming publish would otherwise expose terminal/idle state
+    // while the repository still contains the streaming placeholder.
+    if (this.pendingUiUpdate !== undefined) {
+      this.pendingUiUpdate.cancel();
+      this.pendingUiUpdate = undefined;
+    }
+    const terminalRequest = reduceRequestState(this.state.request, terminalAction(run.id, status, error));
     run.finishing = true;
     run.acceptingEvents = false;
-    if (this.activeRun === run) {
-      this.activeRun = undefined;
-    }
     if (run.cancellation !== undefined) {
       run.cancellation.cancel();
     }
@@ -797,14 +830,48 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
     if (status === 'completed' && run.webSearchEnabled && run.activities.length > 0) {
       this.completeSearchActivity(run, run.sources.length);
     }
-    run.assistant = withAssistantContent(run.assistant, run.text, status, run.usage, this.clock.now());
-    this.replaceAssistantInState(run.assistant);
-    this.publish(true);
+    const terminalAssistant = withAssistantContent(run.assistant, run.text, status, run.usage, this.clock.now());
     try {
-      await this.repository.finalizeAssistant(run.assistant, run.sources, run.activities, run.ownerId);
+      await this.repository.finalizeAssistant(terminalAssistant, run.sources, run.activities, run.ownerId);
+      run.assistant = terminalAssistant;
+      this.state = {
+        session: this.state.session,
+        messages: replaceMessage(this.state.messages, terminalAssistant),
+        request: terminalRequest,
+        messageAttachments: this.state.messageAttachments.slice(),
+        messageSources: this.state.messageSources.slice(),
+        selection: this.state.selection,
+        contextTruncated: this.state.contextTruncated
+      };
     } catch (_) {
-      // Runtime state stays terminal and recoverable. Native persistence errors
-      // are deliberately not copied into the view projection.
+      // Do not publish a completed in-memory row while RDB still owns a
+      // streaming placeholder. Convert any surviving stream rows to the
+      // durable interrupted state so reopening the session cannot hide the
+      // answer until the user switches away and back again.
+      try {
+        await this.repository.recoverInterruptedStreams();
+      } catch (_) {}
+      const persistenceError = appError(
+        'storageFailure', 'The completed answer could not be saved locally.', true, 'terminal_persistence'
+      );
+      run.assistant = withAssistantContent(terminalAssistant, run.text, 'interrupted', run.usage, this.clock.now());
+      this.state = {
+        session: this.state.session,
+        messages: replaceMessage(this.state.messages, run.assistant),
+        request: reduceRequestState(this.state.request, terminalAction(run.id, 'interrupted', persistenceError)),
+        messageAttachments: this.state.messageAttachments.slice(),
+        messageSources: this.state.messageSources.slice(),
+        selection: this.state.selection,
+        contextTruncated: this.state.contextTruncated
+      };
+    } finally {
+      // Keep the active-run gate until terminal persistence settles. Otherwise
+      // an immediate send/session reload can read the still-streaming row and
+      // overwrite the completed in-memory answer until the user reopens it.
+      if (this.activeRun === run) {
+        this.activeRun = undefined;
+      }
+      this.publish(true);
     }
   }
 
@@ -825,6 +892,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       session: this.state.session,
       messages: replaceMessage(this.state.messages, assistant),
       request: this.state.request,
+      messageAttachments: this.state.messageAttachments.slice(),
       messageSources: this.state.messageSources.slice(),
       selection: this.state.selection,
       contextTruncated: this.state.contextTruncated
@@ -873,6 +941,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         usage: this.state.request.usage,
         error: this.state.request.error
       },
+      messageAttachments: this.state.messageAttachments.slice(),
       messageSources: this.state.messageSources.slice(),
       selection: this.state.selection,
       contextTruncated: this.state.contextTruncated
@@ -894,6 +963,18 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       }
     }).catch((): void => {});
     return await result;
+  }
+
+  private currentFailureFor(message: ChatMessage): AppError | undefined {
+    if (message.status !== 'failed' || this.state.request.phase !== 'failed') {
+      return undefined;
+    }
+    for (let index = this.state.messages.length - 1; index >= 0; index -= 1) {
+      if (this.state.messages[index].role === 'assistant') {
+        return this.state.messages[index].id === message.id ? this.state.request.error : undefined;
+      }
+    }
+    return undefined;
   }
 
   private hasDraftAttachments(): boolean {
@@ -938,16 +1019,44 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       session: this.state.session,
       messages: this.state.messages.slice(),
       request: this.state.request,
+      messageAttachments: this.state.messageAttachments.slice(),
       messageSources: sourcesForMessageReplacement(this.state.messageSources, messageId, sources),
       selection: this.state.selection,
       contextTruncated: this.state.contextTruncated
     };
     this.publish(false);
   }
+
+  private async loadMessageAttachments(messages: Array<ChatMessage>): Promise<Array<Attachment>> {
+    const result: Array<Attachment> = [];
+    for (let index = 0; index < messages.length; index += 1) {
+      if (messages[index].role !== 'user') {
+        continue;
+      }
+      const attachments = await this.repository.listAttachments(messages[index].id);
+      for (let attachmentIndex = 0; attachmentIndex < attachments.length; attachmentIndex += 1) {
+        result.push(attachments[attachmentIndex]);
+      }
+    }
+    return result;
+  }
 }
 
 function emptyViewState(): ChatViewState {
-  return { messages: [], request: initialRequestState(), messageSources: [], contextTruncated: false };
+  return { messages: [], request: initialRequestState(), messageAttachments: [], messageSources: [], contextTruncated: false };
+}
+
+function preNetworkError(error: Object): AppError {
+  if (error instanceof MediaFailure) {
+    return appError('storageFailure', 'The local image could not be prepared.', true, 'preflight_media');
+  }
+  if (error instanceof ConfigurationFailure || error instanceof PreferencesFailure) {
+    return appError('storageFailure', 'Local configuration is unavailable.', true, 'preflight_configuration');
+  }
+  if (error instanceof PersistenceFailure) {
+    return appError('storageFailure', 'Local chat data is unavailable.', true, 'preflight_storage');
+  }
+  return appError('storageFailure', 'Local chat data could not be saved.', true, 'preflight_storage');
 }
 
 function selectionFor(settings: ChatRuntimeSettings, kind: ModelKind, effort: ReasoningEffort | undefined): ModelSelection | undefined {
@@ -1106,8 +1215,11 @@ function previousUserFor(messages: Array<ChatMessage>, assistantIndex: number, s
   return undefined;
 }
 
-function canRestartMessage(message: ChatMessage): boolean {
-  return message.status === 'failed' || message.status === 'cancelled' || message.status === 'interrupted' || message.status === 'completed';
+function canRestartMessage(message: ChatMessage, currentError?: AppError): boolean {
+  if (message.status === 'failed') {
+    return currentError !== undefined && currentError.retryable;
+  }
+  return message.status === 'cancelled' || message.status === 'interrupted' || message.status === 'completed';
 }
 
 function normalizeSessionTitle(value: string): string | undefined {

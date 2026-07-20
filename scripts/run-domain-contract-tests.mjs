@@ -46,6 +46,9 @@ Module._load = function loadArkTsKit(request, parent, isMain) {
   if (request === '@kit.ArkTS') {
     return { util: { TextDecoder: ArkTsTextDecoderShim, TextEncoder: ArkTsTextEncoderShim } };
   }
+  if (request === '@kit.PerformanceAnalysisKit') {
+    return { hilog: { debug() {}, info() {}, warn() {}, error() {}, fatal() {}, isLoggable() { return false; } } };
+  }
   return originalLoad.call(this, request, parent, isMain);
 };
 Module._extensions['.ets'] = (module, filename) => {

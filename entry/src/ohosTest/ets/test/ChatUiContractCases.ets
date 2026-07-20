@@ -1,11 +1,17 @@
 import {
   answerDetails,
+  attachmentsForMessage,
   CHAT_SUGGESTIONS,
+  canRestartMessage,
+  chatFailureAction,
+  chatErrorMessage,
   ChatListChange,
   composerMediaNotice,
   displayModel,
+  drawerSessionSections,
   effortLabel,
   generationStatus,
+  matchingSessions,
   markdownRenderPlan,
   safeLinkForOpen,
   searchFallbackNotice,
@@ -17,7 +23,8 @@ import {
 import { searchSourceDisplayItems, searchSourceSummary } from '../../../main/ets/application/chat/SearchSourcePresentation';
 import { ChatMessageDataSource } from '../../../main/ets/components/chat/ChatMessageDataSource';
 import { scaledTextSize } from '../../../main/ets/design/DesignTokens';
-import { ChatMessage, ChatSession, MessageStatus, SearchSource } from '../../../main/ets/domain/chat/ChatEntities';
+import { appError } from '../../../main/ets/domain/common/AppError';
+import { Attachment, ChatMessage, ChatSession, MessageStatus, SearchSource } from '../../../main/ets/domain/chat/ChatEntities';
 
 class RecordingDataChangeListener implements DataChangeListener {
   reloads: number = 0;
@@ -41,9 +48,14 @@ class RecordingDataChangeListener implements DataChangeListener {
 export function verifyG1SuggestionsRemainLocalFillOnly(): void {
   assertCondition(CHAT_SUGGESTIONS.length === 4, 'The empty state must keep exactly four original suggestion cards.');
   assertCondition(
-    CHAT_SUGGESTIONS[0] === '帮我分析一张图片' && CHAT_SUGGESTIONS[1] === '查询近期信息' &&
-    CHAT_SUGGESTIONS[2] === '帮我进行文字创作' && CHAT_SUGGESTIONS[3] === '帮我比较两个选择',
+    CHAT_SUGGESTIONS[0].prompt === '帮我分析一张图片' && CHAT_SUGGESTIONS[1].prompt === '查询近期信息' &&
+    CHAT_SUGGESTIONS[2].prompt === '帮我进行文字创作' && CHAT_SUGGESTIONS[3].prompt === '帮我比较两个选择',
     'Suggestion copy must stay stable and local; sending remains a separate explicit UI action.'
+  );
+  assertCondition(
+    CHAT_SUGGESTIONS[0].title.length > 0 && CHAT_SUGGESTIONS[0].detail.length > 0 && CHAT_SUGGESTIONS[0].kind === 'image' &&
+    CHAT_SUGGESTIONS[1].kind === 'search' && CHAT_SUGGESTIONS[2].kind === 'writing' && CHAT_SUGGESTIONS[3].kind === 'compare',
+    'Each fixed prompt must carry its own local card presentation without adding a request action.'
   );
 }
 
@@ -98,7 +110,11 @@ export function verifyG1StableDataSourceUpdatesOnlyLastStreamingRow(): void {
   const change = source.sync(updated);
   assertCondition(change.kind === 'last' && change.index === 499, 'A 500-message stream must identify only the active final row.');
   assertCondition(listener.changes.length === 1 && listener.changes[0] === 499 && listener.reloads === 0, 'Streaming must emit a final-row data notification rather than a full reload.');
-  assertCondition(source.stableId(updated[499]) === 'message-499' && source.totalCount() === 500, 'Stable message IDs and 500-row count must survive the delta update.');
+  assertCondition(
+    source.stableId(updated[499]) === 'message-499' && source.renderKey(many[499]) !== source.renderKey(updated[499]) &&
+      source.totalCount() === 500,
+    'Message identity stays stable while the changed Markdown row receives a new render key.'
+  );
 }
 
 export function verifyG1ScrollPinPolicy(): void {
@@ -109,11 +125,24 @@ export function verifyG1ScrollPinPolicy(): void {
 }
 
 export function verifyG3DrawerSortAndSafeLinks(): void {
+  const now = new Date(2026, 6, 20, 12, 0, 0).getTime();
   const sessions: Array<ChatSession> = [
-    { id: 'old', title: '旧会话', modelKind: 'terra', createdAt: 1, updatedAt: 10 },
-    { id: 'new', title: '新会话', modelKind: 'sol', createdAt: 2, updatedAt: 20 }
+    { id: 'older', title: '七月旅行路线建议', modelKind: 'terra', createdAt: 1, updatedAt: new Date(2026, 6, 16, 10, 0, 0).getTime() },
+    { id: 'yesterday', title: '比较两个选择', modelKind: 'sol', createdAt: 2, updatedAt: new Date(2026, 6, 19, 18, 0, 0).getTime() },
+    { id: 'current', title: '整理今天的工作计划', modelKind: 'terra', createdAt: 3, updatedAt: new Date(2026, 6, 20, 11, 30, 0).getTime() }
   ];
-  assertCondition(sortedSessions(sessions)[0].id === 'new', 'The drawer must sort sessions by most recent update.');
+  assertCondition(sortedSessions(sessions)[0].id === 'current', 'The drawer must sort sessions by most recent update.');
+  assertCondition(matchingSessions(sessions, '比较').length === 1 && matchingSessions(sessions, '比较')[0].id === 'yesterday',
+    'Drawer search must filter only the locally supplied title and preserve its session identity.');
+  const sections = drawerSessionSections(sessions, 'current', '', now);
+  assertCondition(sections.length === 3 && sections[0].label === '今天' && sections[1].label === '昨天' && sections[2].label === '更早',
+    'Drawer groups must derive Today, Yesterday and Earlier deterministically from the injected current time.');
+  assertCondition(sections[0].rows[0].id === 'current' && sections[0].rows[0].selected &&
+    sections[0].rows[0].updatedAtText === '7月20日 11:30',
+  'The selected session must retain its stable id and a real local update time.');
+  const rowFields = Object.keys(sections[0].rows[0]).sort().join('|');
+  assertCondition(rowFields === 'id|selected|title|updatedAtText',
+    'Drawer rows must contain title/time/selected metadata only; no icon or leading-slot field is allowed.');
   assertCondition(safeLinkForOpen(' https://example.com/a ') === 'https://example.com/a', 'Safe HTTPS links must be normalized before opening.');
   assertCondition(safeLinkForOpen('http://example.com') === 'http://example.com', 'Safe HTTP links remain supported for answer citations.');
   assertCondition(safeLinkForOpen('javascript:alert(1)') === undefined && safeLinkForOpen('file:///secret') === undefined, 'Unsafe schemes must never reach the platform opener.');
@@ -149,6 +178,78 @@ export function verifyH3ComposerFeedbackAndSourceProjectionStaySafe(): void {
   const projected = sourcesForMessage(projectedSources, 'assistant-current');
   assertCondition(projected.length === 1 && projected[0].id === 'current',
     'Assistant rendering must receive only the sources projected for its own message id.');
+  const projectedAttachments: Array<Attachment> = [
+    attachment('image-old', 'user-old'),
+    attachment('image-current', 'user-current')
+  ];
+  const messageImages = attachmentsForMessage(projectedAttachments, 'user-current');
+  assertCondition(messageImages.length === 1 && messageImages[0].id === 'image-current',
+    'User rendering must receive only persisted image thumbnails projected for its own message id.');
+}
+
+export function verifySafeTypedChatErrorMessages(): void {
+  const authentication = chatErrorMessage(appError('authentication', 'provider-secret-marker', false, 'http_401'));
+  const interrupted = chatErrorMessage(appError('interrupted', 'raw-stream-marker', true, 'stream_closed_early'));
+  const rateLimited = chatErrorMessage(appError('rateLimited', 'raw-rate-marker', true, 'http_429'));
+  const searchUnsupported = chatErrorMessage(appError('searchUnsupported', 'raw-search-marker', false, 'web_search_unsupported'));
+  const preflightConfiguration = chatErrorMessage(appError('storageFailure', 'raw-config-marker', true, 'preflight_configuration'));
+  const preflightMedia = chatErrorMessage(appError('storageFailure', 'raw-media-marker', true, 'preflight_media'));
+  const requestTooLarge = chatErrorMessage(appError('invalidRequest', 'raw-413-marker', false, 'http_413'));
+  const serverNoResponse = chatErrorMessage(appError('networkUnavailable', 'raw-no-response-marker', true, 'server_no_response'));
+  assertCondition(authentication.indexOf('API Key') >= 0 && authentication.indexOf('provider-secret-marker') < 0,
+    'Authentication feedback must be actionable without rendering provider text.');
+  assertCondition(interrupted.indexOf('中断') >= 0 && interrupted.indexOf('raw-stream-marker') < 0,
+    'Interrupted feedback must identify the safe failure category without rendering transport text.');
+  assertCondition(rateLimited.indexOf('频繁') >= 0 && rateLimited.indexOf('raw-rate-marker') < 0,
+    'Rate-limit feedback must identify the safe failure category without rendering provider text.');
+  assertCondition(searchUnsupported.indexOf('联网搜索') >= 0 && searchUnsupported.indexOf('raw-search-marker') < 0,
+    'Search capability feedback must identify the safe failure category without rendering provider text.');
+  assertCondition(preflightConfiguration.indexOf('配置') >= 0 && preflightConfiguration.indexOf('raw-config-marker') < 0,
+    'A typed local configuration failure must show actionable safe recovery copy.');
+  assertCondition(preflightMedia.indexOf('图片') >= 0 && preflightMedia.indexOf('raw-media-marker') < 0,
+    'A typed local media failure must show actionable safe recovery copy.');
+  assertCondition(requestTooLarge.indexOf('图片请求过大') >= 0 && requestTooLarge.indexOf('raw-413-marker') < 0,
+    'An HTTP 413 must identify image size recovery instead of being misreported as a network outage.');
+  assertCondition(serverNoResponse.indexOf('服务端未返回') >= 0 && serverNoResponse.indexOf('raw-no-response-marker') < 0,
+    'A headerless server close must identify the image-request recovery path instead of claiming the phone is offline.');
+  assertCondition(chatErrorMessage(appError('cancelled', 'raw-cancel-marker', false)) === '',
+    'User cancellation must remain silent.');
+  assertCondition(
+    chatFailureAction(appError('timeout', 'raw-timeout-marker', true, 'timeout')) === 'retry' &&
+      chatFailureAction(appError('networkUnavailable', 'raw-network-marker', true, 'network_unavailable')) === 'retry',
+    'Typed retryable timeout and network failures must expose retry without reading a provider message.'
+  );
+  assertCondition(
+    chatFailureAction(appError('authentication', 'raw-auth-marker', false, 'http_401')) === 'settings' &&
+      chatFailureAction(appError('storageFailure', 'raw-config-marker', true, 'preflight_configuration')) === 'settings',
+    'Authentication and local preflight configuration failures must direct the user to Settings.'
+  );
+  assertCondition(
+    chatFailureAction(appError('cancelled', 'raw-cancel-marker', false)) === 'none' &&
+      chatFailureAction(appError('invalidRequest', 'raw-invalid-marker', false, 'http_400')) === 'none',
+    'Cancelled and non-retryable failures must not invent a recovery action or leak raw markers.'
+  );
+  const failed = message('assistant-failed', 'failed', '');
+  assertCondition(
+    !canRestartMessage(failed) && !canRestartMessage(failed, false) && canRestartMessage(failed, true) &&
+      canRestartMessage(message('assistant-completed', 'completed', 'answer'), false),
+    'Failed replies must default to no retry and offer it only when the current typed error permits it, while completed replies retain regenerate.'
+  );
+}
+
+function attachment(id: string, messageId: string): Attachment {
+  return {
+    id: id,
+    messageId: messageId,
+    origin: 'photo',
+    mimeType: 'image/jpeg',
+    normalizedPath: 'attachments/session/' + id + '.jpg',
+    thumbnailPath: 'attachments/session/' + id + '-thumb.jpg',
+    width: 32,
+    height: 32,
+    byteSize: 512,
+    createdAt: 1
+  };
 }
 
 function message(id: string, status: MessageStatus, text: string): ChatMessage {
@@ -184,5 +285,6 @@ export const CHAT_UI_CONTRACT_CASES: Array<ChatUiContractCase> = [
   { name: 'sorts drawer sessions and rejects unsafe links', verify: verifyG3DrawerSortAndSafeLinks },
   { name: 'models large-font sizing without clipping scale drift', verify: verifyG3LargeFontLayoutModel },
   { name: 'normalizes source presentation before a link can be opened', verify: verifyI2SourceDisplayContractRejectsUnsafeAndDuplicateUrls },
-  { name: 'keeps picker feedback and source projections local to their UI owner', verify: verifyH3ComposerFeedbackAndSourceProjectionStaySafe }
+  { name: 'keeps picker feedback and source projections local to their UI owner', verify: verifyH3ComposerFeedbackAndSourceProjectionStaySafe },
+  { name: 'maps typed chat failures to safe actionable copy', verify: verifySafeTypedChatErrorMessages }
 ];

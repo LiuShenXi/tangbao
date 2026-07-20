@@ -1,11 +1,11 @@
 # Tangbao
 
 Tangbao is a single-user HarmonyOS phone application. This repository contains
-the Phase C domain shell, Phase D secure local foundation, Phase E
-onboarding/settings flow, and the Phase F1/F2 typed Responses streaming core,
-generated and verified with the approved HarmonyOS toolchain. Phase F3 chat
-orchestration and the Phase G chat UI are implemented; media normalization,
-search-capability fallback, and real-service workflows remain later milestones.
+the secure local foundation, onboarding/settings flow, typed Responses
+streaming core, chat orchestration and UI, media flow, search fallback, and
+release hardening generated and verified with the approved HarmonyOS
+toolchain. The remaining release gate is a locally signed physical-device
+acceptance run with real service credentials.
 
 ## Phase B shell and Phase C domain contracts
 
@@ -24,8 +24,8 @@ search-capability fallback, and real-service workflows remain later milestones.
 - The local test runner and the on-device Hypium target execute the same
   exported domain-case manifest, so a case cannot silently pass in one runner
   while being omitted from the other.
-- It follows the system color mode and font-size scale reported by the Ability
-  configuration. The API 23/24 SDK exposes no reliable reduced-motion
+- The initial release always uses the light palette while still following the
+  system font-size scale reported by the Ability configuration. The API 23/24 SDK exposes no reliable reduced-motion
   configuration field, so the Settings placeholder supplies a local static
   ribbon preview switch until a supported system adapter is available.
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) records the actual runtime
@@ -39,9 +39,12 @@ search-capability fallback, and real-service workflows remain later milestones.
   read only at the outbound-request boundary. The adapter never exposes an
   enumeration operation, uses update-then-add with a duplicate-race retry, and
   removes idempotently.
-- Asset Store records use `DEVICE_FIRST_UNLOCKED` accessibility and deliberately
-  omit persistent-after-uninstall behavior. No permission for persistent Asset
-  data is declared.
+- Asset Store records use `DEVICE_FIRST_UNLOCKED` accessibility without
+  `IS_PERSISTENT` or `STORE_PERSISTENT_DATA`. That persistent-after-uninstall
+  mode cannot be provisioned by the local debug profile and would make saves
+  fail. Normal Asset Store records remain queryable across routine process
+  restarts and local overwrite installs; “Reset all configuration” explicitly
+  removes the two aliases.
 - `@kit.ArkData` Preferences contain only the canonical HTTPS service root,
   onboarding state, last selected model, per-model effort, and editable model
   ID/display name. Every write flushes the cached context-scoped Preferences
@@ -71,8 +74,9 @@ search-capability fallback, and real-service workflows remain later milestones.
   only a stable success/failure category. Request bodies, response bodies,
   headers, and native error details never enter UI state or persistence.
 - Credential inputs use password mode with autofill, copying, and reveal
-  controls disabled. Their drafts are memory-only and are cleared when the app
-  backgrounds, the page disappears, or a successful save/reset completes.
+  controls disabled. Their drafts are memory-only; a temporary background
+  transition preserves them so the second key can be copied, while leaving the
+  page, process destruction, or a successful save/reset clears them.
 - Editing a single model invalidates only that model's test. Editing the shared
   Base URL invalidates both. Settings show configured/not-configured state only;
   an empty credential field preserves the existing credential and explicit
@@ -90,15 +94,19 @@ search-capability fallback, and real-service workflows remain later milestones.
   and `stream: true`.
 - NetworkKit streaming is framed as UTF-8 SSE (including CRLF/LF, comments,
   arbitrary byte splits, final unterminated events, and optional `[DONE]`).
-  `response.completed` is the only successful terminal signal; a stream that
-  ends first is interrupted. Late callbacks after `dataEnd`, cancellation, or
-  completion are ignored, and the native request is destroyed at most once.
+  Normal completion uses `response.completed`. A validated
+  `response.output_text.done` is accepted only as a compatibility terminal when
+  a clean 2xx close omits the trailing completion frame; `[DONE]` and `dataEnd`
+  alone never prove success. Pre-status delivery is bounded at 2,048 chunks / 8
+  MiB so normal NetworkKit callback ordering is not mistaken for overflow.
+  Late callbacks after `dataEnd`, cancellation, or completion are ignored, and
+  the native request is destroyed at most once.
 - The event decoder emits typed lifecycle/text/search/source/usage events only.
   It discards reasoning text, never duplicates `response.output_text.done`,
   validates and de-duplicates sources/citations, and retains no raw provider
   payload, request body, image Data URL, response body, or credential for
   logging or persistence.
-- The shared local and on-device test manifests contain the same 53 contract
+- The shared local and on-device test manifests contain the same contract
   cases, including streaming, orchestration, and chat-UI contracts. Phase F3
   creates local turns, checkpoints assistant drafts, and exposes a safe typed
   chat projection without calling an external API in tests.
@@ -118,6 +126,25 @@ search-capability fallback, and real-service workflows remain later milestones.
   are disabled; links are revalidated in the platform adapter before opening.
   Answer details show the persisted model label, effort, and returned usage
   without exposing editable model IDs in the daily chat surface.
+- Failure banners map the typed safe category to actionable Chinese copy, so
+  authentication, rate limit, timeout, network, invalid-request, and interrupted
+  responses are distinguishable without displaying provider text.
+
+## Phase H media acquisition
+
+- PhotoViewPicker staging first uses the documented asynchronous read-only URI
+  opener with bounded grant-propagation retries. On nova 14, a descriptor-only
+  `fileIo.openSync` compatibility fallback remains for the observed async-open
+  failure, then bytes copy asynchronously into app-owned staging with
+  bounded short-read/short-write loops until EOF. This avoids assuming a
+  granted content URI supports `stat` or one-shot copying; partial files are
+  deleted and system URIs never enter persistence.
+- Camera output already targets an app-owned destination. Gallery and camera
+  paths then share the same decode, orientation, 2048-pixel edge, 512 KiB output,
+  thumbnail, preview, removal, and request-only Data URL lifecycle.
+- Valid screenshots and PNGs without EXIF continue as unrotated images.
+  Documented orientation strings and numeric `1..8` values are normalized, and
+  request Base64 is produced only after every expected file byte is read.
 
 ## Phase A prerequisite
 
@@ -170,7 +197,7 @@ outside tracked `build-profile.json5` configuration.
 
 ## Required local checks
 
-Use the build helper from a plain PowerShell session. It activates the
+On Windows, use the build helper from a plain PowerShell session. It activates the
 DevEco-supplied tools only in its own process, so it does not rely on the old
 global OHPM installation or persist environment changes. Replace
 `<DevEcoStudio>` with the IDE installation directory.
@@ -179,6 +206,52 @@ global OHPM installation or persist environment changes. Replace
 .\scripts\build.ps1 -Task tasks -DevEcoStudioHome '<DevEcoStudio>'
 .\scripts\build.ps1 -Task all -DevEcoStudioHome '<DevEcoStudio>'
 ```
+
+## macOS build and own-phone install
+
+On Apple Silicon macOS, use `scripts/build-macos.sh`. It accepts either the
+installed `/Applications/DevEco-Studio.app` bundle or its `Contents` directory,
+checks the bundled JBR,
+Node, OHPM, Hvigor, HDC, and SDK layout, and exports `DEVECOSTUDIO_HOME`,
+`DEVECO_SDK_HOME`, `NODE_HOME`, `JAVA_HOME`, and `PATH` only for the helper
+process. It first uses
+`DEVECOSTUDIO_HOME`, otherwise it discovers a single DevEco-named bundle in
+`/Applications` or `~/Applications`; pass `--deveco-studio` whenever more than
+one installation exists. It never edits shell profiles, signing configuration,
+or persistent environment values.
+
+```bash
+./scripts/build-macos.sh --help
+./scripts/build-macos.sh tasks
+./scripts/build-macos.sh all
+./scripts/build-macos.sh domainTests
+```
+
+If discovery reports multiple installations, add
+`--deveco-studio '/Applications/<DevEco bundle>.app'` to select the intended
+bundle explicitly.
+
+Use DevEco Studio to create and verify local Huawei debug signing material; do
+not add certificates, private keys, profiles, passwords, or local signing
+overlays to the repository. A normal build may produce an unsigned HAP, which
+is only suitable for simulator validation and must not be installed or
+described as installable on a physical phone.
+
+For a personally owned nova 14, enable USB debugging in Developer options,
+connect a data cable, and approve the device prompt. After DevEco has produced
+and locally verified one signed HAP, pass that exact file and HDC target
+explicitly—this helper does not select, sign, or validate a HAP for you:
+
+```bash
+./scripts/build-macos.sh device-status
+./scripts/build-macos.sh --target '<HDC target>' --hap '<locally signed HAP>' install
+./scripts/build-macos.sh --target '<HDC target>' start
+```
+
+Keep target IDs, HDC output, local paths, signing material, credentials, and
+device logs out of Git. Use the
+[nova 14 acceptance checklist](docs/release/NOVA14_ACCEPTANCE_CHECKLIST.md)
+for the signed-device session and record only its sanitized result fields.
 
 ## Phase C domain tests
 

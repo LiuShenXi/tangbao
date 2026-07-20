@@ -10,11 +10,14 @@ import {
   installConfigurationPageService
 } from '../application/configuration/ApplicationRuntime';
 
+const FOLLOW_SYSTEM_COLOR_MODE: boolean = false;
+
 export default class EntryAbility extends UIAbility {
   private container: ApplicationContainer | undefined = undefined;
 
   private publishSystemSettings(configuration: Configuration): void {
-    const isDark = configuration.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    const isDark = FOLLOW_SYSTEM_COLOR_MODE &&
+      configuration.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     const fontScale = configuration.fontSizeScale && configuration.fontSizeScale > 0
       ? configuration.fontSizeScale
       : 1;
@@ -26,11 +29,6 @@ export default class EntryAbility extends UIAbility {
     this.publishSystemSettings(this.context.config);
     AppStorage.setOrCreate('tangbao.bootstrap.phase', 'bootstrapping');
     this.initializeApplication();
-    // Best effort only: a missing/inapplicable permission must never prevent
-    // emulator development or the onboarding recovery path.
-    windowStage.getMainWindow().then((mainWindow) => {
-      mainWindow.setWindowPrivacyMode(true).catch(() => {});
-    }).catch(() => {});
     windowStage.loadContent('pages/Index', () => {});
   }
 
@@ -39,7 +37,6 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
-    this.container?.getConfigurationService().clearSensitiveDrafts();
     if (this.container !== undefined) {
       void this.container.getChatOrchestrator().onBackground();
     }

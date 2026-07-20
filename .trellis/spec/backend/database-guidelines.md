@@ -45,16 +45,18 @@ Use SQL parameter arrays (`?` plus `SqlValue`) and the repository methods above.
 | v2 | Adds `messages.stream_owner` for active-run ownership without saving a provider response ID. |
 | v3 | Adds `attachments.thumbnail_path`, `width`, `height`, and `byte_size`. Legacy zero dimensions are readable; all new normalized attachments have positive dimensions. |
 
-`migrateTangbaoSchema()` accepts only `PRAGMA user_version` 0, 1, 2, or 3; runs all needed statements and the version bump in one `transaction`; and rejects any other version as `PersistenceFailure('migration_unsupported')`.
+`migrateTangbaoSchema()` accepts only `PRAGMA user_version` 0, 1, 2, or 3; runs all needed statements and the version bump in one `transaction`; and rejects any other version as `PersistenceFailure('migration_unsupported')`. A version-zero store may already contain a subset of v2/v3 columns after an interrupted open: rerun v1 `CREATE IF NOT EXISTS`, inspect each additive column with `PRAGMA table_info`, and add only missing columns. Never delete, rebuild, or overwrite existing rows to repair that state.
 
 No RDB table or column may store API keys, bearer headers, Data URLs/Base64, picker URIs, raw provider payloads, or diagnostics. `Attachment` persists `normalized_path`/`thumbnail_path`, `mime_type`, dimensions, byte size, and origin only.
 
 ### Transaction and stream ownership
 
-- `TangbaoDatabase.write()` serializes mutations. `transaction()` wraps native `beginTrans`/commit/rollback and reduces platform errors to `PersistenceFailure`.
+- `TangbaoDatabase.write()` serializes mutations. `transaction()` obtains a native `relationalStore.Transaction` with `createTransaction()` and routes every transactional `execute`/`query` through that same object before commit/rollback. Do not open a transaction and then issue its statements through `RdbStore`: the reserved transaction connection can block those store-level operations and leave an apparently empty database.
 - Create the session update, completed user row, streaming assistant placeholder, and attachments in one `createStreamingTurn()` transaction.
 - `checkpointAssistantDraft()` is UPDATE-only and conditions on `id`, assistant role, `status = 'streaming'`, and matching `stream_owner`. It must never insert a row; a late checkpoint cannot resurrect a deleted/restarted response.
 - `finalizeAssistant()` updates the owned streaming assistant, sources, activities, and usage in one transaction. Clear `stream_owner` only as part of finalization.
+- `ChatOrchestrator` retains its active terminal-persistence gate until `finalizeAssistant()` settles. It must not accept a new send/session reload or publish idle controls while RDB can still return the streaming placeholder.
+- If `finalizeAssistant()` throws after the final checkpoint, the orchestrator calls `recoverInterruptedStreams()`, publishes a typed `storageFailure` interruption with the retained text, and only then releases the gate. Reopening must never replace a visible answer with a stale `streaming` row.
 - `DraftCheckpointController` coalesces the latest draft and writes after `DRAFT_CHECKPOINT_DELAY_MS = 750`. Flush before completion; cancel checkpoints on cancellation, deletion, restart, clear-all, or ownership change.
 
 ### Attachment paths and cleanup
@@ -68,10 +70,14 @@ No RDB table or column may store API keys, bearer headers, Data URLs/Base64, pic
 | Condition | Result | Required behavior |
 | --- | --- | --- |
 | `user_version` is not 0–3, malformed, or unavailable | `PersistenceFailure('migration_unsupported' or 'storage_failure')` | Stop startup recovery; never wipe/recreate data. |
+| `user_version = 0` but one or more v2/v3 columns already exist | inspect columns and run only missing `ALTER TABLE` statements | Preserve rows and complete the schema in the same transaction. |
 | Any migration statement fails | transaction rollback | Do not set `PRAGMA user_version = 3` or commit partial DDL. |
+| Transaction is created but statements run through `RdbStore` instead of that `Transaction` | connection self-block / incomplete initialization | Route all operations through the active `Transaction`; never mix owners inside one transaction. |
 | Row is missing/wrong type or enum/checkpoint inputs violate entity contract | `PersistenceFailure('invalid_row')` | Reject before leaking native data; no partial persistence. |
 | Path is absolute, URI-like, escaping, malformed, or non-attachment directory | `PersistenceFailure('invalid_attachment_path')` | Do not persist/read/remove it. |
 | Late checkpoint owner/status mismatches | zero-row UPDATE | Treat as safely stale; never INSERT. |
+| Terminal state prepared while `finalizeAssistant()` is delayed | active run remains gated | Reject session reload/next send until the terminal row is durable, then publish idle. |
+| `finalizeAssistant()` throws after a flushed checkpoint | recover owned streaming rows as interrupted | Retain the answer text, publish typed local-save failure, and allow a durable reopen/retry. |
 | File removal fails after durable deletion transaction | update `attachment_cleanup` retry metadata | Keep RDB deletion; retry on a later drain/startup. |
 | Native RDB/ResultSet error | `PersistenceFailure('storage_failure')` | Close ResultSet in `finally`; discard raw platform exception message. |
 
@@ -83,15 +89,18 @@ No RDB table or column may store API keys, bearer headers, Data URLs/Base64, pic
 - **Bad:** call `fileIo.unlink()` before the session-delete transaction commits. A rollback then loses an attachment referenced by a restored row.
 - **Bad:** use `INSERT INTO messages` for a checkpoint or omit `stream_owner` from the UPDATE predicate. Either allows a stale stream to revive/overwrite a newer turn.
 - **Bad:** add `api_key`, `data_url`, or an original picker URI to a table for convenience.
+- **Bad:** call `beginTrans()` or `createTransaction()` and then use `store.executeSql()`/`store.querySql()` for the enclosed work.
 
 ## 6. Tests Required
 
 Extend `entry/src/ohosTest/ets/test/PersistenceContractCases.ets` for every persistence change. Tests must assert:
 
-- v0/v1/v2 migration to v3 is idempotent, transactional, preserves existing rows, adds only the expected fields, and contains no credential column;
+- v0/v1/v2 migration to v3 is idempotent, transactional, preserves existing rows, repairs a version-zero partial column set without duplicate `ALTER TABLE`, and contains no credential column;
 - failed migration rolls back and never commits or advances `user_version`;
 - entity row mappers reject invalid scalar values, enum values, and paths;
 - `createStreamingTurn`, restart, checkpoint, finalization, interruption recovery, delete, and clear cannot recreate a stale assistant row;
+- a blocked `finalizeAssistant()` keeps immediate session reload and the next send gated until the completed row is visible through the repository;
+- a failed `finalizeAssistant()` converts the flushed streaming row to `interrupted`, retains its text, and reopens without hiding the answer;
 - checkpoint coalescing uses 750 ms, flushes the last snapshot, and cancellation suppresses queued work;
 - deletion queues normalized and thumbnail files before child-first row removal, while physical deletion begins only after commit; and
 - cleanup retries survive an error and eventually remove both cache file variants.
@@ -116,6 +125,9 @@ await database.transaction(async () => {
   await deleteChildrenThenSession(sessionId); // parameterized SQL in the repository
 });
 await cleanup.drain(); // after commit; failures remain queued for retry
+
+// TangbaoDatabase internally binds execute/query to the same native
+// relationalStore.Transaction created for this callback.
 
 // Checkpoints update only the still-owned streaming row.
 await database.execute(

@@ -40,6 +40,7 @@ export class TangbaoDatabase implements PersistenceGateway {
   private store: relationalStore.RdbStore | undefined = undefined;
   private initialization: Promise<void> | undefined = undefined;
   private writeTail: Promise<void> = Promise.resolve();
+  private activeTransaction: relationalStore.Transaction | undefined = undefined;
 
   constructor(context: common.Context, databaseName: string = TANGBAO_DATABASE_NAME) {
     this.context = context;
@@ -55,6 +56,15 @@ export class TangbaoDatabase implements PersistenceGateway {
 
   async execute(sql: string, args?: Array<SqlValue>): Promise<void> {
     try {
+      const transaction = this.activeTransaction;
+      if (transaction !== undefined) {
+        if (args === undefined) {
+          await transaction.execute(sql);
+        } else {
+          await transaction.execute(sql, args);
+        }
+        return;
+      }
       const store = await this.requireStore();
       if (args === undefined) {
         await store.executeSql(sql);
@@ -69,8 +79,13 @@ export class TangbaoDatabase implements PersistenceGateway {
   async query(sql: string, args?: Array<SqlValue>): Promise<Array<PersistenceRow>> {
     let resultSet: relationalStore.ResultSet | undefined = undefined;
     try {
-      const store = await this.requireStore();
-      resultSet = args === undefined ? await store.querySql(sql) : await store.querySql(sql, args);
+      const transaction = this.activeTransaction;
+      if (transaction !== undefined) {
+        resultSet = args === undefined ? await transaction.querySql(sql) : await transaction.querySql(sql, args);
+      } else {
+        const store = await this.requireStore();
+        resultSet = args === undefined ? await store.querySql(sql) : await store.querySql(sql, args);
+      }
       return this.readRows(resultSet);
     } catch (_) {
       throw new PersistenceFailure('storage_failure');
@@ -96,22 +111,25 @@ export class TangbaoDatabase implements PersistenceGateway {
 
   async transaction<T>(operation: () => Promise<T>): Promise<T> {
     return this.write(async (): Promise<T> => {
-      let transactionId: number | undefined = undefined;
+      let transaction: relationalStore.Transaction | undefined = undefined;
       try {
         const store = await this.requireStore();
-        transactionId = await store.beginTrans();
+        transaction = await store.createTransaction();
+        this.activeTransaction = transaction;
         const result = await operation();
-        await store.commit(transactionId);
+        await transaction.commit();
         return result;
       } catch (_) {
-        if (transactionId !== undefined) {
+        if (transaction !== undefined) {
           try {
-            await (await this.requireStore()).rollback(transactionId);
+            await transaction.rollback();
           } catch (_) {
             // The caller still receives the original, sanitized failure.
           }
         }
         throw new PersistenceFailure('storage_failure');
+      } finally {
+        this.activeTransaction = undefined;
       }
     });
   }

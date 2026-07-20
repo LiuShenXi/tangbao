@@ -344,9 +344,11 @@ Transport requirements:
 - accept CRLF and LF
 - ignore comments/empty SSE fields
 - parse each `data:` JSON payload independently
-- primarily complete on `response.completed`
+- normally complete on `response.completed`
+- allow up to 2,048 chunks / 8 MiB before the status promise settles, then reject bounded overflow
+- treat validated `response.output_text.done` as a compatibility completion only when a clean 2xx close omits the trailing `response.completed`; if no prior delta exists, use its final `text` exactly once
 - tolerate a normal connection close after completion
-- optionally tolerate `[DONE]`, but never require it
+- optionally tolerate `[DONE]`, but never use it as proof of completion
 - expose cancellation that closes the request and transitions state once
 
 ### 7.3 Response events handled in MVP
@@ -372,6 +374,10 @@ Use `@kit.AssetStoreKit` through `ApiKeyVault`:
 - returned secret held only for request construction and released from references immediately after headers are created
 - no method returns all secrets or exposes them to UI state
 - test-connection UI reports only configured/not configured and success/failure
+- new assets use normal Asset Store lifetime with `DEVICE_FIRST_UNLOCKED` and no `Tag.IS_PERSISTENT`/`STORE_PERSISTENT_DATA`; the local debug profile cannot provision persistent-after-uninstall storage, while normal records are verified to survive process restart and local overwrite install until explicit reset
+- onboarding and Settings replacement-key drafts stay only in page-local memory; a
+  temporary application background transition preserves them so a second key can
+  be copied, while page disappearance and process destruction still clear them
 
 Preferences contain only Base URL, model metadata, last model, last effort and onboarding state.
 
@@ -425,6 +431,7 @@ Repository APIs return domain entities and own all row mapping. No page or store
 
 - create user + assistant placeholder in one transaction
 - finalize assistant text, status, usage and sources in one transaction
+- the native `createTransaction()` owns every enclosed query and write; never issue those statements through the parent `RdbStore`
 - delete session and dependent records in one transaction, then remove attachment files
 - if file removal fails, record a cleanup retry; never restore deleted chat rows solely because a cache file remains
 - clear-all removes RDB rows, attachment directory and non-secret conversation preferences; keys remain unless the user explicitly chooses “reset app configuration”
@@ -437,17 +444,20 @@ Do not write every text delta. Update UI in memory and checkpoint assistant draf
 
 ```text
 PhotoViewPicker / CameraPicker URI
-  → copy to app sandbox temp file
+  → acquire the granted read-only descriptor (nova 14 uses `fileIo.openSync` only for this step)
+  → copy bounded chunks through short-read/short-write loops until EOF
   → ImageSource decode and validate
   → apply orientation
   → scale longest edge to at most 2048 px
   → preserve PNG only when transparency is required; otherwise JPEG quality ~82
-  → enforce per-image output cap (target ≤ 2 MB)
+  → enforce per-image output cap (target ≤ 512 KiB after nova 14 upload validation)
   → save normalized attachment
   → encode current attachments as Data URLs at request time
 ```
 
 If normalization cannot produce a valid bounded image, block sending and show a local error. Image base64 must never be persisted in RDB.
+
+PhotoViewPicker staging may use `openSync` only to acquire nova 14's granted read-only descriptor; it must not synchronously read or copy image bytes, nor assume the URI supports `stat`/`copyFile`. It uses bounded asynchronous File Kit reads and writes, closes both handles in `finally`, and deletes any partial destination on failure.
 
 ## 11. UI and Visual System
 
@@ -457,6 +467,7 @@ If normalization cannot produce a valid bounded image, block sending and show a 
 - Chat uses a left session drawer, centered model selector and right new-chat action.
 - Settings is reached from the drawer footer.
 - Image preview is a modal/sheet route and remains replaceable if the third-party preview package is removed.
+- Chat failure banners select fixed Chinese copy from `AppError.kind` (authentication, rate limit, timeout, network, invalid request, interruption, storage); provider or native error text is never rendered.
 
 ### 11.2 Design tokens
 
@@ -477,6 +488,11 @@ Dark theme:
 - accent `#FF87A0`
 - primary text `#F4F5FA`
 - secondary text `#AEB2C2`
+
+The initial release always selects the light palette, regardless of the
+HarmonyOS system color mode. The dark palette remains available for a future
+in-app theme selector. System font scaling continues to follow the platform
+configuration.
 
 Typography uses HarmonyOS Sans/system font with distinct roles:
 

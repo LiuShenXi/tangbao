@@ -1,6 +1,7 @@
 import { image } from '@kit.ImageKit';
 import { MediaFailure, OrientationTransform, PixelDimensions } from '../../domain/media/MediaPolicies';
 import { DecodedImage, ImageCodecGateway } from './MediaContracts';
+import { parseImageOrientation } from './ImageOrientationPolicy';
 
 /**
  * Narrow API-24 Image Kit adapter. ImageSource, PixelMap, and ImagePacker are
@@ -15,21 +16,39 @@ export class HarmonyImageCodec implements ImageCodecGateway {
     if (source === undefined) {
       throw new MediaFailure('image_invalid');
     }
+    let pixelMap: image.PixelMap | undefined = undefined;
     try {
       const sourceInfo = await source.getImageInfo();
-      const orientationValue = await source.getImageProperty(image.PropertyKey.ORIENTATION);
-      const pixelMap = await source.createPixelMap({
+      let orientation: number | undefined = undefined;
+      try {
+        orientation = parseImageOrientation(await source.getImageProperty(image.PropertyKey.ORIENTATION));
+      } catch (_) {
+        // Screenshots and other valid images may have no EXIF block. HarmonyOS
+        // reports that as an image-property error; it is an unrotated image,
+        // not a decode failure.
+      }
+      pixelMap = await source.createPixelMap({
         editable: true,
         desiredPixelFormat: image.PixelMapFormat.RGBA_8888
       });
       const pixelInfo = await pixelMap.getImageInfo();
       const decoded: DecodedImage = {
         sourceDimensions: { width: sourceInfo.size.width, height: sourceInfo.size.height },
-        orientation: parseOrientation(orientationValue),
+        orientation: orientation,
         hasAlpha: pixelInfo.alphaType !== image.AlphaType.OPAQUE
       };
       this.pixelMaps.set(decoded, pixelMap);
       return decoded;
+    } catch (_) {
+      if (pixelMap !== undefined) {
+        try {
+          await pixelMap.release();
+        } catch (_) {}
+      }
+      // ImageKit exceptions are platform-owned values. Do not rethrow an
+      // arbitrary value across the typed media boundary (ArkTS forbids it);
+      // callers only need the safe decode-failure category.
+      throw new MediaFailure('image_invalid');
     } finally {
       try {
         await source.release();
@@ -80,9 +99,4 @@ export class HarmonyImageCodec implements ImageCodecGateway {
     }
     return pixelMap;
   }
-}
-
-function parseOrientation(value: string): number | undefined {
-  const parsed = Number.parseInt(value, 10);
-  return parsed >= 1 && parsed <= 8 ? parsed : undefined;
 }

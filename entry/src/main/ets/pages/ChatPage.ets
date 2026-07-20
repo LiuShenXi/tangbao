@@ -3,10 +3,16 @@ import { fileUri } from '@kit.CoreFileKit';
 import { ChatOrchestrator, ChatViewState } from '../application/chat/ChatOrchestrator';
 import {
   CHAT_SUGGESTIONS,
+  ChatSuggestion,
+  ChatSuggestionKind,
+  ChatFailureAction,
+  attachmentsForMessage,
+  chatFailureAction,
+  chatErrorMessage,
   composerMediaNotice,
   displayModel,
+  effortLabel,
   generationStatus,
-  genericChatError,
   searchFallbackNotice,
   sourcesForMessage,
   shouldAutoScroll,
@@ -21,15 +27,20 @@ import { ChatMessageDataSource } from '../components/chat/ChatMessageDataSource'
 import { MarkdownMessage } from '../components/chat/MarkdownMessage';
 import { SessionDrawer } from '../components/chat/SessionDrawer';
 import { SearchSources } from '../components/chat/SearchSources';
-import { AppRoute, scaledTextSize, TangbaoPalette, TangbaoTokens } from '../design/DesignTokens';
-import { ChatMessage, ChatSession, NormalizedImage, SearchSource } from '../domain/chat/ChatEntities';
+import { AppRoute, LIGHT_PALETTE, scaledTextSize, TangbaoPalette, TangbaoTokens } from '../design/DesignTokens';
+import { Attachment, ChatMessage, ChatSession, NormalizedImage, SearchSource } from '../domain/chat/ChatEntities';
 import { ModelKind, ReasoningEffort } from '../domain/model/ModelProfile';
 import { RequestPhase } from '../domain/request/RequestState';
+
+interface PopupVisibilityEvent {
+  isVisible: boolean;
+}
 
 function emptyChatViewState(): ChatViewState {
   return {
     messages: [],
     request: { phase: 'idle', text: '', sources: [] },
+    messageAttachments: [],
     messageSources: [],
     contextTruncated: false
   };
@@ -38,11 +49,7 @@ function emptyChatViewState(): ChatViewState {
 /** Production coordinator: it subscribes to the safe runtime projection and never reads a repository or credential. */
 @Component
 export struct ChatPage {
-  @Prop palette: TangbaoPalette = {
-    background: '#F7F7FB', surface: '#FFFFFF', surfaceMuted: '#EEEDF8', primary: '#7667F2',
-    primarySoft: '#E8E5FF', accent: '#F06B86', textPrimary: '#202230', textSecondary: '#74788C',
-    outline: '#DEDFE8', ribbon: '#B8B0FF'
-  };
+  @Prop palette: TangbaoPalette = LIGHT_PALETTE;
   @Prop systemFontScale: number = 1;
   @Prop reducedMotion: boolean = false;
   @Link currentRoute: AppRoute;
@@ -50,17 +57,23 @@ export struct ChatPage {
   @State drawerVisible: boolean = false;
   @State sessions: Array<ChatSession> = [];
   @State currentSessionId: string = '';
+  @State currentSessionTitle: string = '';
+  @State currentSessionUpdatedAt: number = 0;
   @State selectedModel: ModelKind = 'terra';
   @State selectedEffort: ReasoningEffort = 'medium';
   @State requestPhase: RequestPhase = 'idle';
   @State contextTruncated: boolean = false;
-  @State genericErrorVisible: boolean = false;
+  @State errorMessage: string = '';
   @State messageCount: number = 0;
   @State activeAssistantId: string = '';
+  @State latestFailureRetryable: boolean = false;
+  @State latestFailureAction: ChatFailureAction = 'none';
   @State unreadMessageCount: number = 0;
   @State draftAttachments: Array<NormalizedImage> = [];
+  @State messageAttachments: Array<Attachment> = [];
   @State messageSources: Array<SearchSource> = [];
   @State mediaNotice: string = '';
+  @State effortMenuVisible: boolean = false;
   private readonly messageDataSource: ChatMessageDataSource = new ChatMessageDataSource();
   private readonly messageScroller: Scroller = new Scroller();
   private stopSubscription: (() => void) | undefined = undefined;
@@ -71,7 +84,7 @@ export struct ChatPage {
   aboutToAppear(): void {
     const runtime = this.runtime();
     if (runtime === undefined) {
-      this.genericErrorVisible = true;
+      this.errorMessage = chatErrorMessage(undefined);
       return;
     }
     this.stopSubscription = runtime.subscribe((state: ChatViewState): void => this.applyViewState(state));
@@ -96,7 +109,7 @@ export struct ChatPage {
   /** UI callbacks surface runtime failures instead of dropping rejected promises. */
   private runPageAction(action: Promise<void>): void {
     void action.catch((): void => {
-      this.genericErrorVisible = true;
+      this.errorMessage = chatErrorMessage(undefined);
     });
   }
 
@@ -105,19 +118,214 @@ export struct ChatPage {
       this.requestPhase === 'searching' || this.requestPhase === 'streaming';
   }
 
+  private hasTerminalRequestFailure(): boolean {
+    return this.requestPhase === 'failed' || this.requestPhase === 'interrupted';
+  }
+
+  /** ArkUI applies the system fp scale; do not multiply the linked scale a second time. */
+  private textSize(baseSize: number): number {
+    return scaledTextSize(baseSize, 1);
+  }
+
+  /** Board-derived shape icons avoid font-glyph clipping at large system text sizes. */
+  @Builder
+  private menuIcon(color: string): void {
+    Column({ space: 3 }) {
+      Row()
+        .width(16)
+        .height(2)
+        .backgroundColor(color)
+        .borderRadius(TangbaoTokens.radius.pill)
+      Row()
+        .width(16)
+        .height(2)
+        .backgroundColor(color)
+        .borderRadius(TangbaoTokens.radius.pill)
+      Row()
+        .width(16)
+        .height(2)
+        .backgroundColor(color)
+        .borderRadius(TangbaoTokens.radius.pill)
+    }
+      .width(16)
+      .height(16)
+      .justifyContent(FlexAlign.Center)
+      .alignItems(HorizontalAlign.Center)
+  }
+
+  @Builder
+  private plusIcon(color: string): void {
+    Stack({ alignContent: Alignment.Center }) {
+      Row()
+        .width(18)
+        .height(2)
+        .backgroundColor(color)
+        .borderRadius(TangbaoTokens.radius.pill)
+      Row()
+        .width(2)
+        .height(18)
+        .backgroundColor(color)
+        .borderRadius(TangbaoTokens.radius.pill)
+    }
+    .width(22)
+    .height(22)
+  }
+
+  @Builder
+  private chevronDownIcon(color: string): void {
+    Stack({ alignContent: Alignment.Center }) {
+      Row()
+        .width(8)
+        .height(2)
+        .backgroundColor(color)
+        .borderRadius(TangbaoTokens.radius.pill)
+        .rotate({ angle: 42 })
+        .translate({ x: -3, y: 0 })
+      Row()
+        .width(8)
+        .height(2)
+        .backgroundColor(color)
+        .borderRadius(TangbaoTokens.radius.pill)
+        .rotate({ angle: -42 })
+        .translate({ x: 3, y: 0 })
+    }
+    .width(18)
+    .height(18)
+  }
+
+  @Builder
+  private attachmentIcon(color: string): void {
+    Stack({ alignContent: Alignment.Center }) {
+      Row()
+        .width(9)
+        .height(17)
+        .backgroundColor(Color.Transparent)
+        .border({ width: 1.6, color: color })
+        .borderRadius(5)
+        .rotate({ angle: -40 })
+        .translate({ x: -2, y: 2 })
+      Row()
+        .width(9)
+        .height(17)
+        .backgroundColor(Color.Transparent)
+        .border({ width: 1.6, color: color })
+        .borderRadius(5)
+        .rotate({ angle: -40 })
+        .translate({ x: 2, y: -2 })
+    }
+    .width(20)
+    .height(20)
+  }
+
+  @Builder
+  private sendIcon(color: string): void {
+    Stack({ alignContent: Alignment.Center }) {
+      Row()
+        .width(17)
+        .height(2)
+        .backgroundColor(color)
+        .borderRadius(TangbaoTokens.radius.pill)
+        .translate({ x: -1, y: 0 })
+      Row()
+        .width(9)
+        .height(2)
+        .backgroundColor(color)
+        .borderRadius(TangbaoTokens.radius.pill)
+        .rotate({ angle: 45 })
+        .translate({ x: 5, y: -3 })
+      Row()
+        .width(9)
+        .height(2)
+        .backgroundColor(color)
+        .borderRadius(TangbaoTokens.radius.pill)
+        .rotate({ angle: -45 })
+        .translate({ x: 5, y: 3 })
+    }
+    .width(24)
+    .height(24)
+  }
+
+  @Builder
+  private stopIcon(color: string): void {
+    Row()
+      .width(12)
+      .height(12)
+      .backgroundColor(color)
+      .borderRadius(2)
+  }
+
+  @Builder
+  private closeIcon(color: string): void {
+    Stack({ alignContent: Alignment.Center }) {
+      Row()
+        .width(18)
+        .height(2)
+        .backgroundColor(color)
+        .borderRadius(TangbaoTokens.radius.pill)
+        .rotate({ angle: 45 })
+      Row()
+        .width(18)
+        .height(2)
+        .backgroundColor(color)
+        .borderRadius(TangbaoTokens.radius.pill)
+        .rotate({ angle: -45 })
+    }
+    .width(20)
+    .height(20)
+  }
+
+  @Builder
+  private selectedEffortCheck(color: string): void {
+    Stack({ alignContent: Alignment.Center }) {
+      Row()
+        .width(6)
+        .height(2)
+        .backgroundColor(color)
+        .borderRadius(TangbaoTokens.radius.pill)
+        .rotate({ angle: 42 })
+        .translate({ x: -3, y: 2 })
+      Row()
+        .width(11)
+        .height(2)
+        .backgroundColor(color)
+        .borderRadius(TangbaoTokens.radius.pill)
+        .rotate({ angle: -43 })
+        .translate({ x: 2, y: -1 })
+    }
+    .width(16)
+    .height(16)
+  }
+
+  @Builder
+  private effortSelectionMark(effort: ReasoningEffort): void {
+    if (this.selectedEffort === effort) {
+      this.selectedEffortCheck(this.palette.primary)
+    } else {
+      Blank()
+        .width(16)
+        .height(16)
+    }
+  }
+
   private applyViewState(next: ChatViewState): void {
     const beforeSessionId = this.currentSessionId;
     const change = this.messageDataSource.sync(next.messages);
     this.viewState = next;
     this.currentSessionId = next.session?.id ?? '';
+    this.currentSessionTitle = next.session?.title ?? '';
+    this.currentSessionUpdatedAt = next.session?.updatedAt ?? 0;
     this.selectedModel = next.selection?.profile.kind ?? this.selectedModel;
     this.selectedEffort = next.selection?.effort ?? this.selectedEffort;
     this.requestPhase = next.request.phase;
     this.contextTruncated = next.contextTruncated;
+    this.messageAttachments = next.messageAttachments;
     this.messageSources = next.messageSources;
     this.messageCount = next.messages.length;
     this.activeAssistantId = this.findLastAssistantId(next.messages);
-    this.genericErrorVisible = next.request.phase === 'failed' || next.request.phase === 'interrupted';
+    this.latestFailureRetryable = next.request.error?.retryable ?? false;
+    this.latestFailureAction = chatFailureAction(next.request.error);
+    this.errorMessage = next.request.phase === 'failed' || next.request.phase === 'interrupted' ?
+      chatErrorMessage(next.request.error) : '';
     if (shouldAutoScroll(this.pinnedToBottom, this.userJustSent, change)) {
       this.scrollToBottom();
       this.unreadMessageCount = 0;
@@ -137,6 +345,17 @@ export struct ChatPage {
       }
     }
     return '';
+  }
+
+  /** The transcript header stays inside the page layer and consumes the existing typed session projection. */
+  private conversationUpdatedAtText(): string {
+    if (this.currentSessionUpdatedAt <= 0) {
+      return '';
+    }
+    const updated = new Date(this.currentSessionUpdatedAt);
+    const hour = updated.getHours() < 10 ? '0' + updated.getHours().toString() : updated.getHours().toString();
+    const minute = updated.getMinutes() < 10 ? '0' + updated.getMinutes().toString() : updated.getMinutes().toString();
+    return '今天 ' + hour + ':' + minute;
   }
 
   private scrollToBottom(): void {
@@ -196,6 +415,54 @@ export struct ChatPage {
     }
   }
 
+  private sentAttachmentPreviews(messageId: string): Array<AttachmentPreviewItem> {
+    const attachments = attachmentsForMessage(this.messageAttachments, messageId);
+    const result: Array<AttachmentPreviewItem> = [];
+    for (let index = 0; index < attachments.length; index += 1) {
+      const source = this.thumbnailUri(attachments[index]);
+      if (source.length > 0) {
+        result.push({
+          id: attachments[index].id,
+          thumbnailUri: source,
+          description: '我发送的图片 ' + (index + 1).toString()
+        });
+      }
+    }
+    return result;
+  }
+
+  private sentAttachmentGridWidth(messageId: string): number {
+    return this.sentAttachmentPreviews(messageId).length === 1 ? 92 : 192;
+  }
+
+  private sentAttachmentGridHeight(messageId: string): number {
+    return this.sentAttachmentPreviews(messageId).length > 2 ? 192 : 92;
+  }
+
+  @Builder
+  private sentAttachmentGrid(messageId: string): void {
+    if (this.sentAttachmentPreviews(messageId).length > 0) {
+      Grid() {
+        ForEach(this.sentAttachmentPreviews(messageId), (item: AttachmentPreviewItem): void => {
+          GridItem() {
+            Image(item.thumbnailUri)
+              .width(92)
+              .height(92)
+              .objectFit(ImageFit.Cover)
+              .backgroundColor(this.palette.surfaceMuted)
+              .borderRadius(TangbaoTokens.radius.chip)
+              .accessibilityText(item.description)
+          }
+        }, (item: AttachmentPreviewItem): string => item.id)
+      }
+      .width(this.sentAttachmentGridWidth(messageId))
+      .height(this.sentAttachmentGridHeight(messageId))
+      .columnsTemplate(this.sentAttachmentPreviews(messageId).length === 1 ? '1fr' : '1fr 1fr')
+      .rowsGap(TangbaoTokens.space.xs)
+      .columnsGap(TangbaoTokens.space.xs)
+    }
+  }
+
   private async addPhotos(): Promise<void> {
     const runtime = this.runtime();
     if (runtime === undefined || this.isGenerating()) {
@@ -230,7 +497,7 @@ export struct ChatPage {
       return;
     }
     if (!await runtime.removeDraftAttachment(attachmentId)) {
-      this.genericErrorVisible = true;
+      this.errorMessage = chatErrorMessage(undefined);
       return;
     }
     this.draftAttachments = runtime.listDraftAttachments();
@@ -307,10 +574,15 @@ export struct ChatPage {
     await runtime.selectModel({ modelKind: this.selectedModel, effort: effort });
   }
 
+  private async chooseEffortFromPopup(effort: ReasoningEffort): Promise<void> {
+    this.effortMenuVisible = false;
+    await this.chooseEffort(effort);
+  }
+
   private async sendOrStop(): Promise<void> {
     const runtime = this.runtime();
     if (runtime === undefined) {
-      this.genericErrorVisible = true;
+      this.errorMessage = chatErrorMessage(undefined);
       return;
     }
     if (this.isGenerating()) {
@@ -337,11 +609,11 @@ export struct ChatPage {
       } else {
         this.userJustSent = false;
         this.draftAttachments = runtime.listDraftAttachments();
-        this.genericErrorVisible = true;
+        this.errorMessage = chatErrorMessage(runtime.getSnapshot().request.error);
       }
     } catch (_) {
       this.userJustSent = false;
-      this.genericErrorVisible = true;
+      this.errorMessage = chatErrorMessage(undefined);
     }
   }
 
@@ -351,67 +623,342 @@ export struct ChatPage {
       return;
     }
     if (!await runtime.restartAssistant(messageId)) {
-      this.genericErrorVisible = true;
+      this.errorMessage = chatErrorMessage(undefined);
     }
   }
 
   @Builder
   private effortSelector(): void {
-    Row({ space: TangbaoTokens.space.xs }) {
-      Button('标准')
-        .height(40)
-        .backgroundColor(this.selectedEffort === 'medium' ? this.palette.primarySoft : this.palette.surfaceMuted)
-        .fontColor(this.palette.primary)
-        .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
-        .borderRadius(TangbaoTokens.radius.chip)
-        .accessibilityText('思考强度，标准')
-        .onClick((): void => { this.runPageAction(this.chooseEffort('medium')); })
-      Button('深入')
-        .height(40)
-        .backgroundColor(this.selectedEffort === 'high' ? this.palette.primarySoft : this.palette.surfaceMuted)
-        .fontColor(this.palette.primary)
-        .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
-        .borderRadius(TangbaoTokens.radius.chip)
-        .accessibilityText('思考强度，深入')
-        .onClick((): void => { this.runPageAction(this.chooseEffort('high')); })
-      Button('最高')
-        .height(40)
-        .backgroundColor(this.selectedEffort === 'xhigh' ? this.palette.primarySoft : this.palette.surfaceMuted)
-        .fontColor(this.palette.primary)
-        .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
-        .borderRadius(TangbaoTokens.radius.chip)
-        .accessibilityText('思考强度，最高')
-        .onClick((): void => { this.runPageAction(this.chooseEffort('xhigh')); })
+    Button() {
+      Row({ space: TangbaoTokens.space.xs }) {
+        Text(effortLabel(this.selectedEffort))
+          .fontSize(this.textSize(TangbaoTokens.type.caption))
+          .fontColor(this.palette.primary)
+          .fontWeight(FontWeight.Medium)
+          .maxFontScale(1.5)
+        this.chevronDownIcon(this.palette.textSecondary)
+      }
+      .width(83)
+      .height(27)
+      .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
+      .backgroundColor(this.palette.surface)
+      .borderRadius(9)
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
     }
-    .width('100%')
+      .width(104)
+      .height(TangbaoTokens.control.minimumTouchTarget)
+      .padding(0)
+      .backgroundColor(Color.Transparent)
+      .borderRadius(9)
+      .accessibilityText('思考强度，' + effortLabel(this.selectedEffort))
+      .onClick((): void => { this.effortMenuVisible = !this.effortMenuVisible; })
+      .bindPopup(this.effortMenuVisible, {
+        builder: this.effortDropdown,
+        placement: Placement.TopLeft,
+        offset: { x: 82, y: 0 },
+        targetSpace: 4,
+        enableArrow: false,
+        popupColor: Color.Transparent,
+        mask: false,
+        onStateChange: (event: PopupVisibilityEvent): void => { this.effortMenuVisible = event.isVisible; }
+      })
+  }
+
+  @Builder
+  private effortDropdown(): void {
+    Column({ space: TangbaoTokens.space.xs }) {
+      Button() {
+        Row({ space: TangbaoTokens.space.sm }) {
+          this.effortSelectionMark('medium')
+          Text('标准（推荐）')
+            .fontSize(this.textSize(TangbaoTokens.type.caption))
+            .fontColor(this.selectedEffort === 'medium' ? this.palette.primary : this.palette.textPrimary)
+            .fontWeight(FontWeight.Medium)
+            .maxFontScale(1.6)
+        }
+        .width('100%')
+        .height('100%')
+        .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
+        .backgroundColor(this.selectedEffort === 'medium' ? this.palette.primarySoft : Color.Transparent)
+        .borderRadius(9)
+        .alignItems(VerticalAlign.Center)
+      }
+        .width('100%')
+        .height(35)
+        .padding(0)
+        .backgroundColor(Color.Transparent)
+        .accessibilityText('标准，推荐')
+        .onClick((): void => { this.runPageAction(this.chooseEffortFromPopup('medium')); })
+
+      Button() {
+        Row({ space: TangbaoTokens.space.sm }) {
+          this.effortSelectionMark('high')
+          Text('深入')
+            .fontSize(this.textSize(TangbaoTokens.type.caption))
+            .fontColor(this.selectedEffort === 'high' ? this.palette.primary : this.palette.textPrimary)
+            .fontWeight(FontWeight.Medium)
+            .maxFontScale(1.6)
+        }
+        .width('100%')
+        .height('100%')
+        .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
+        .backgroundColor(this.selectedEffort === 'high' ? this.palette.primarySoft : Color.Transparent)
+        .borderRadius(9)
+        .alignItems(VerticalAlign.Center)
+      }
+        .width('100%')
+        .height(36)
+        .padding(0)
+        .backgroundColor(Color.Transparent)
+        .borderRadius(9)
+        .accessibilityText('深入')
+        .onClick((): void => { this.runPageAction(this.chooseEffortFromPopup('high')); })
+
+      Row()
+        .width('100%')
+        .height(1)
+        .backgroundColor(this.palette.outline)
+
+      Button() {
+        Row({ space: TangbaoTokens.space.sm }) {
+          this.effortSelectionMark('xhigh')
+          Column({ space: 1 }) {
+            Text('最高')
+              .fontSize(this.textSize(TangbaoTokens.type.caption))
+              .fontColor(this.selectedEffort === 'xhigh' ? this.palette.primary : this.palette.textPrimary)
+              .fontWeight(FontWeight.Medium)
+              .maxFontScale(1.6)
+            Text('更慢 / 消耗更多')
+              .fontSize(this.textSize(11))
+              .fontColor(this.palette.textSecondary)
+              .maxFontScale(1.5)
+          }
+        }
+        .width('100%')
+        .height('100%')
+        .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
+        .backgroundColor(this.selectedEffort === 'xhigh' ? this.palette.primarySoft : Color.Transparent)
+        .borderRadius(9)
+        .alignItems(VerticalAlign.Center)
+      }
+        .width('100%')
+        .height(52)
+        .padding(0)
+        .backgroundColor(Color.Transparent)
+        .borderRadius(9)
+        .accessibilityText('最高，响应更慢且消耗更多')
+        .onClick((): void => { this.runPageAction(this.chooseEffortFromPopup('xhigh')); })
+    }
+    .width(228)
+    .padding(TangbaoTokens.space.sm)
+    .backgroundColor(this.palette.surface)
+    .border({ width: 0.5, color: this.palette.outline })
+    .borderRadius(15)
+  }
+
+  @Builder
+  private sugarWrapperMark(): void {
+    Text('糖')
+      .width(32)
+      .height(32)
+      .textAlign(TextAlign.Center)
+      .fontSize(this.textSize(TangbaoTokens.type.caption))
+      .fontWeight(FontWeight.Medium)
+      .fontColor(this.palette.primary)
+      .maxFontScale(1.5)
+      .backgroundColor(this.palette.primarySoft)
+      .borderRadius(TangbaoTokens.radius.chip)
+  }
+
+  private suggestionBadge(kind: ChatSuggestionKind): string {
+    if (kind === 'image') {
+      return '▧';
+    }
+    if (kind === 'search') {
+      return '⌕';
+    }
+    if (kind === 'writing') {
+      return '✎';
+    }
+    return '⇄';
+  }
+
+  @Builder
+  private suggestionCard(suggestion: ChatSuggestion): void {
+    Button() {
+      Column({ space: TangbaoTokens.space.xs }) {
+        Text(this.suggestionBadge(suggestion.kind))
+          .width(24)
+          .height(24)
+          .textAlign(TextAlign.Center)
+          .fontSize(this.textSize(11))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.palette.primary)
+          .maxFontScale(1.5)
+          .backgroundColor(this.palette.primarySoft)
+          .borderRadius(TangbaoTokens.radius.chip)
+        Text(suggestion.title)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .fontSize(this.textSize(TangbaoTokens.type.label))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.palette.textPrimary)
+          .maxFontScale(1.5)
+        Text(suggestion.detail)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .fontSize(this.textSize(TangbaoTokens.type.caption))
+          .fontColor(this.palette.textSecondary)
+          .maxFontScale(1.5)
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+    }
+    .layoutWeight(1)
+    .constraintSize({ minHeight: 96 })
+    .padding(TangbaoTokens.space.sm)
+    .backgroundColor(this.palette.surface)
+    .border({ width: 0.5, color: this.palette.outline })
+    .borderRadius(TangbaoTokens.radius.card)
+    .accessibilityText('填入建议，' + suggestion.prompt)
+    .onClick((): void => { this.draft = suggestion.prompt; })
   }
 
   @Builder
   private suggestionCards(): void {
     Column({ space: TangbaoTokens.space.sm }) {
-      Text('从一个想法开始')
-        .fontSize(scaledTextSize(TangbaoTokens.type.title, this.systemFontScale))
-        .fontWeight(FontWeight.Medium)
-        .fontColor(this.palette.textPrimary)
-      Text('选择建议会填入输入框，你可以继续修改后再发送。')
-        .fontSize(scaledTextSize(TangbaoTokens.type.body, this.systemFontScale))
-        .fontColor(this.palette.textSecondary)
-        .lineHeight(24)
-      ForEach(CHAT_SUGGESTIONS, (suggestion: string): void => {
-        Button(suggestion)
-          .width('100%')
-          .height(52)
-          .backgroundColor(this.palette.surface)
-          .fontColor(this.palette.textPrimary)
-          .fontSize(scaledTextSize(TangbaoTokens.type.label, this.systemFontScale))
-          .borderRadius(TangbaoTokens.radius.card)
-          .accessibilityText('填入建议，' + suggestion)
-          .onClick((): void => { this.draft = suggestion; })
-      }, (suggestion: string): string => suggestion)
+      Row({ space: TangbaoTokens.space.sm }) {
+        this.suggestionCard(CHAT_SUGGESTIONS[0])
+        this.suggestionCard(CHAT_SUGGESTIONS[1])
+      }
+      .width('100%')
+      Row({ space: TangbaoTokens.space.sm }) {
+        this.suggestionCard(CHAT_SUGGESTIONS[2])
+        this.suggestionCard(CHAT_SUGGESTIONS[3])
+      }
+      .width('100%')
     }
     .width('100%')
-    .padding(TangbaoTokens.space.xl)
+  }
+
+  @Builder
+  private emptyChatHero(): void {
+    Column({ space: TangbaoTokens.space.md }) {
+      Row({ space: TangbaoTokens.space.sm }) {
+        this.sugarWrapperMark()
+        Text('糖包，今天想聊什么？')
+          .fontSize(this.textSize(TangbaoTokens.type.title))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.palette.textPrimary)
+          .maxFontScale(1.6)
+      }
+      .accessibilityText('糖包，开始新的对话')
+      .alignItems(VerticalAlign.Center)
+      Text('可以问问题、分析图片，或者一起理清一个想法。')
+        .fontSize(this.textSize(TangbaoTokens.type.label))
+        .fontColor(this.palette.textSecondary)
+        .lineHeight(20)
+        .maxLines(2)
+      this.suggestionCards()
+      Text('选择建议会填入输入框；也可以直接开始输入。')
+        .fontSize(this.textSize(TangbaoTokens.type.caption))
+        .fontColor(this.palette.textSecondary)
+    }
+    .width('100%')
+    .padding({ left: TangbaoTokens.space.lg, right: TangbaoTokens.space.lg, top: TangbaoTokens.space.lg })
     .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  private headerBar(): void {
+    Row() {
+      Button() {
+        this.menuIcon(this.palette.textSecondary)
+      }
+        .width(TangbaoTokens.control.minimumTouchTarget)
+        .height(TangbaoTokens.control.minimumTouchTarget)
+        .padding(0)
+        .backgroundColor(Color.Transparent)
+        .borderRadius(TangbaoTokens.radius.pill)
+        .accessibilityText('打开会话抽屉')
+        .onClick((): void => {
+          this.drawerVisible = true;
+          this.runPageAction(this.refreshSessions());
+        })
+      Button() {
+        Row({ space: TangbaoTokens.space.xs }) {
+          Text(displayModel(this.selectedModel))
+            .fontColor(this.palette.textSecondary)
+            .fontSize(this.textSize(TangbaoTokens.type.caption))
+            .fontWeight(FontWeight.Medium)
+            .maxFontScale(1.4)
+          this.chevronDownIcon(this.palette.textSecondary)
+        }
+        .width(148)
+        .height(28)
+        .padding({ left: TangbaoTokens.space.md, right: TangbaoTokens.space.md })
+        .backgroundColor(this.palette.surfaceMuted)
+        .borderRadius(9)
+        .justifyContent(FlexAlign.SpaceBetween)
+        .alignItems(VerticalAlign.Center)
+      }
+        .width(156)
+        .height(TangbaoTokens.control.minimumTouchTarget)
+        .padding(0)
+        .backgroundColor(Color.Transparent)
+        .borderRadius(9)
+        .accessibilityText('当前模型，' + displayModel(this.selectedModel))
+        .bindMenu([
+          { value: 'Terra · 日常', action: (): void => { this.runPageAction(this.chooseModel('terra')); } },
+          { value: 'Sol · 强力', action: (): void => { this.runPageAction(this.chooseModel('sol')); } }
+        ])
+      Button() {
+        this.plusIcon(this.palette.primary)
+      }
+        .width(TangbaoTokens.control.minimumTouchTarget)
+        .height(TangbaoTokens.control.minimumTouchTarget)
+        .padding(0)
+        .enabled(!this.isGenerating())
+        .backgroundColor(Color.Transparent)
+        .borderRadius(TangbaoTokens.radius.pill)
+        .accessibilityText('新建对话')
+        .onClick((): void => { this.runPageAction(this.newChat()); })
+    }
+    .width('100%')
+    .padding({ left: TangbaoTokens.space.lg, right: TangbaoTokens.space.lg, top: TangbaoTokens.space.sm })
+    .justifyContent(FlexAlign.SpaceBetween)
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  private conversationHeader(): void {
+    if (this.messageCount > 0 && this.currentSessionTitle.length > 0) {
+      Column({ space: TangbaoTokens.space.xs }) {
+        Row()
+          .width('100%')
+          .height(1)
+          .backgroundColor(this.palette.outline)
+        Column({ space: 2 }) {
+          Text(this.currentSessionTitle)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontSize(this.textSize(18))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.palette.textPrimary)
+            .maxFontScale(1.6)
+          Text(this.conversationUpdatedAtText())
+            .fontSize(this.textSize(TangbaoTokens.type.caption))
+            .fontColor(this.palette.textSecondary)
+            .maxFontScale(1.5)
+            .accessibilityText('会话更新于' + this.conversationUpdatedAtText())
+        }
+        .width('100%')
+        .padding({ left: TangbaoTokens.space.lg, right: TangbaoTokens.space.lg, top: TangbaoTokens.space.xs })
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+    }
   }
 
   @Builder
@@ -419,15 +966,22 @@ export struct ChatPage {
     if (message.role === 'user') {
       Row() {
         Blank()
-        Text(message.text)
-          .padding(TangbaoTokens.space.lg)
-          .backgroundColor(this.palette.primary)
-          .fontColor('#FFFFFF')
-          .fontSize(scaledTextSize(TangbaoTokens.type.body, this.systemFontScale))
-          .lineHeight(24)
-          .maxFontScale(2)
-          .borderRadius(TangbaoTokens.radius.card)
-          .accessibilityText('我的消息，' + message.text)
+        Column({ space: TangbaoTokens.space.xs }) {
+          this.sentAttachmentGrid(message.id)
+          if (message.text.trim().length > 0) {
+            Text(message.text)
+              .constraintSize({ maxWidth: '68%' })
+              .padding({ left: TangbaoTokens.space.md, right: TangbaoTokens.space.md, top: 10, bottom: 10 })
+              .backgroundColor(this.palette.primary)
+              .fontColor('#FFFFFF')
+              .fontSize(this.textSize(TangbaoTokens.type.body))
+              .lineHeight(24)
+              .maxFontScale(2)
+              .borderRadius(18)
+              .accessibilityText('我的消息，' + message.text)
+          }
+        }
+        .alignItems(HorizontalAlign.End)
       }
       .width('100%')
       .alignItems(VerticalAlign.Top)
@@ -440,9 +994,13 @@ export struct ChatPage {
           reducedMotion: this.reducedMotion,
           isActive: this.isGenerating() && message.id === this.activeAssistantId,
           activeStatus: this.isGenerating() && message.id === this.activeAssistantId ? generationStatus(this.requestPhase) : '',
+          retryableFailure: message.id === this.activeAssistantId && this.latestFailureRetryable,
+          failureMessage: message.id === this.activeAssistantId && this.hasTerminalRequestFailure() ? this.errorMessage : '',
+          failureAction: message.id === this.activeAssistantId && this.hasTerminalRequestFailure() ? this.latestFailureAction : 'none',
           onCopy: (text: string): void => { this.copy(text); },
           onOpenLink: (url: string): void => { this.openLink(url); },
-          onRestart: (messageId: string): void => { this.runPageAction(this.restartAssistant(messageId)); }
+          onRestart: (messageId: string): void => { this.runPageAction(this.restartAssistant(messageId)); },
+          onSettings: (): void => { this.currentRoute = 'settings'; }
         })
         SearchSources({
           sources: sourcesForMessage(this.messageSources, message.id),
@@ -452,7 +1010,7 @@ export struct ChatPage {
         })
         if (message.id === this.activeAssistantId && searchFallbackNotice(this.viewState.request.searchUnavailable).length > 0) {
           Text(searchFallbackNotice(this.viewState.request.searchUnavailable))
-            .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
+            .fontSize(this.textSize(TangbaoTokens.type.caption))
             .fontColor(this.palette.textSecondary)
             .accessibilityText(searchFallbackNotice(this.viewState.request.searchUnavailable))
         }
@@ -461,57 +1019,138 @@ export struct ChatPage {
     }
   }
 
+  @Builder
+  private inlineComposerError(): void {
+    if (this.errorMessage.length > 0 && !this.hasTerminalRequestFailure()) {
+      Row({ space: TangbaoTokens.space.sm }) {
+        Text(this.errorMessage)
+          .layoutWeight(1)
+          .fontSize(this.textSize(TangbaoTokens.type.caption))
+          .fontColor(this.palette.accent)
+          .lineHeight(20)
+          .accessibilityText(this.errorMessage)
+        Button() {
+          this.closeIcon(this.palette.accent)
+        }
+          .width(40)
+          .height(40)
+          .padding(0)
+          .backgroundColor(Color.Transparent)
+          .borderRadius(TangbaoTokens.radius.chip)
+          .accessibilityText('关闭错误提示')
+          .onClick((): void => { this.errorMessage = ''; })
+      }
+      .width('100%')
+      .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.xs })
+      .backgroundColor(this.palette.primarySoft)
+      .borderRadius(TangbaoTokens.radius.chip)
+    }
+  }
+
+  @Builder
+  private composerPanel(): void {
+    Column({ space: TangbaoTokens.space.xs }) {
+      this.inlineComposerError()
+      Column({ space: TangbaoTokens.space.xs }) {
+        Row() {
+          this.effortSelector()
+          if (this.draftAttachments.length > 0) {
+            Text(this.draftAttachments.length.toString() + ' / 4')
+              .fontSize(this.textSize(TangbaoTokens.type.caption))
+              .fontColor(this.palette.textSecondary)
+              .maxFontScale(1.5)
+              .accessibilityText('已添加 ' + this.draftAttachments.length.toString() + ' 张图片，最多 4 张')
+          }
+        }
+        .width('100%')
+        .height(44)
+        .alignItems(VerticalAlign.Center)
+
+        if (this.draftAttachments.length > 0) {
+          AttachmentStrip({
+            items: this.attachmentPreviews(),
+            palette: this.palette,
+            systemFontScale: this.systemFontScale,
+            onRemove: (attachmentId: string): void => { this.runPageAction(this.removeDraftAttachment(attachmentId)); }
+          })
+        }
+
+        Row()
+          .width('100%')
+          .height(1)
+          .backgroundColor(this.palette.outline)
+
+        Row() {
+          Button() {
+            this.attachmentIcon(this.palette.textSecondary)
+          }
+            .width(TangbaoTokens.control.minimumTouchTarget)
+            .height(TangbaoTokens.control.minimumTouchTarget)
+            .padding(0)
+            .enabled(!this.isGenerating())
+            .backgroundColor(Color.Transparent)
+            .borderRadius(TangbaoTokens.radius.pill)
+            .accessibilityText('添加图片')
+            .bindMenu([
+              { value: '从相册选择', action: (): void => { this.runPageAction(this.addPhotos()); } },
+              { value: '拍照', action: (): void => { this.runPageAction(this.addCameraPhoto()); } }
+            ])
+          TextInput({ text: this.draft, placeholder: '输入你的问题…' })
+            .layoutWeight(1)
+            .height(TangbaoTokens.control.minimumTouchTarget)
+            .maxLength(4000)
+            .padding({ left: 0, right: TangbaoTokens.space.xs, top: 0, bottom: 0 })
+            .backgroundColor(Color.Transparent)
+            .fontSize(this.textSize(TangbaoTokens.type.body))
+            .accessibilityText('聊天输入框')
+            .onChange((value: string): void => { this.draft = value; })
+          Button() {
+            if (this.isGenerating()) {
+              this.stopIcon('#FFFFFF')
+            } else {
+              this.sendIcon('#FFFFFF')
+            }
+          }
+            .width(TangbaoTokens.control.minimumTouchTarget)
+            .height(TangbaoTokens.control.minimumTouchTarget)
+            .padding(0)
+            .enabled(this.isGenerating() || this.draft.trim().length > 0 || this.draftAttachments.length > 0)
+            .backgroundColor(this.palette.primary)
+            .borderRadius(13)
+            .accessibilityText(this.isGenerating() ? '停止生成' : '发送消息')
+            .onClick((): void => { this.runPageAction(this.sendOrStop()); })
+        }
+        .width('100%')
+        .height(TangbaoTokens.control.minimumTouchTarget)
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 137 })
+      .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm, top: TangbaoTokens.space.sm, bottom: TangbaoTokens.space.sm })
+      .backgroundColor(this.palette.surfaceMuted)
+      .border({ width: 0.5, color: this.palette.outline })
+      .borderRadius(TangbaoTokens.radius.card)
+    }
+    .width('100%')
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       Column({ space: TangbaoTokens.space.sm }) {
-        Row({ space: TangbaoTokens.space.sm }) {
-          Button('会话')
-            .height(48)
-            .backgroundColor(this.palette.surfaceMuted)
-            .fontColor(this.palette.primary)
-            .fontSize(scaledTextSize(TangbaoTokens.type.label, this.systemFontScale))
-            .borderRadius(TangbaoTokens.radius.chip)
-            .accessibilityText('打开会话抽屉')
-            .onClick((): void => {
-              this.drawerVisible = true;
-              this.runPageAction(this.refreshSessions());
-            })
-          Button(displayModel(this.selectedModel))
-            .layoutWeight(1)
-            .height(48)
-            .backgroundColor(this.palette.surfaceMuted)
-            .fontColor(this.palette.textPrimary)
-            .fontSize(scaledTextSize(TangbaoTokens.type.label, this.systemFontScale))
-            .borderRadius(TangbaoTokens.radius.chip)
-            .accessibilityText('当前模型，' + displayModel(this.selectedModel))
-            .bindMenu([
-              { value: 'Terra · 日常', action: (): void => { this.runPageAction(this.chooseModel('terra')); } },
-              { value: 'Sol · 强力', action: (): void => { this.runPageAction(this.chooseModel('sol')); } }
-            ])
-          Button('新建')
-            .height(48)
-            .enabled(!this.isGenerating())
-            .backgroundColor(this.palette.primary)
-            .fontColor('#FFFFFF')
-            .fontSize(scaledTextSize(TangbaoTokens.type.label, this.systemFontScale))
-            .borderRadius(TangbaoTokens.radius.chip)
-            .accessibilityText('新建对话')
-            .onClick((): void => { this.runPageAction(this.newChat()); })
-        }
-        .width('100%')
-        .padding({ left: TangbaoTokens.space.lg, right: TangbaoTokens.space.lg, top: TangbaoTokens.space.sm })
+        this.headerBar()
+        this.conversationHeader()
 
         if (this.contextTruncated) {
           Text('本次请求仅携带最近 12 轮文字对话。')
             .width('100%')
             .padding({ left: TangbaoTokens.space.lg, right: TangbaoTokens.space.lg })
-            .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
+            .fontSize(this.textSize(TangbaoTokens.type.caption))
             .fontColor(this.palette.textSecondary)
             .accessibilityText('本次请求仅携带最近 12 轮文字对话')
         }
 
         if (this.messageCount === 0) {
-          this.suggestionCards()
+          this.emptyChatHero()
           Blank()
         } else {
           List({ space: TangbaoTokens.space.md, scroller: this.messageScroller }) {
@@ -519,7 +1158,7 @@ export struct ChatPage {
               ListItem() {
                 this.messageRow(message)
               }
-            }, (message: ChatMessage): string => this.messageDataSource.stableId(message))
+            }, (message: ChatMessage): string => this.messageDataSource.renderKey(message))
           }
           .width('100%')
           .layoutWeight(1)
@@ -549,76 +1188,11 @@ export struct ChatPage {
             })
         }
 
-        if (this.genericErrorVisible) {
-          Text(genericChatError())
-            .width('100%')
-            .padding({ left: TangbaoTokens.space.lg, right: TangbaoTokens.space.lg })
-            .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
-            .fontColor(this.palette.accent)
-            .accessibilityText(genericChatError())
-        }
-
-        Column({ space: TangbaoTokens.space.sm }) {
-          this.effortSelector()
-          AttachmentStrip({
-            items: this.attachmentPreviews(),
-            palette: this.palette,
-            systemFontScale: this.systemFontScale,
-            onRemove: (attachmentId: string): void => { this.runPageAction(this.removeDraftAttachment(attachmentId)); }
-          })
-          Row({ space: TangbaoTokens.space.sm }) {
-            Button('图片')
-              .height(40)
-              .layoutWeight(1)
-              .enabled(!this.isGenerating())
-              .backgroundColor(this.palette.surfaceMuted)
-              .fontColor(this.palette.primary)
-              .borderRadius(TangbaoTokens.radius.chip)
-              .accessibilityText('从相册添加图片')
-              .onClick((): void => { this.runPageAction(this.addPhotos()); })
-            Button('拍照')
-              .height(40)
-              .layoutWeight(1)
-              .enabled(!this.isGenerating())
-              .backgroundColor(this.palette.surfaceMuted)
-              .fontColor(this.palette.primary)
-              .borderRadius(TangbaoTokens.radius.chip)
-              .accessibilityText('拍照并添加图片')
-              .onClick((): void => { this.runPageAction(this.addCameraPhoto()); })
-          }
-          .width('100%')
-          if (this.selectedEffort === 'xhigh') {
-            Text('最高档响应更慢，可能显著增加额度消耗。')
-              .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
-              .fontColor(this.palette.accent)
-              .accessibilityText('最高档响应更慢，可能显著增加额度消耗')
-          }
-          Row({ space: TangbaoTokens.space.sm }) {
-            TextArea({ text: this.draft, placeholder: '输入你的问题…' })
-              .layoutWeight(1)
-              .minLines(1)
-              .maxLines(5)
-              .maxLength(4000)
-              .fontSize(scaledTextSize(TangbaoTokens.type.body, this.systemFontScale))
-              .accessibilityText('聊天输入框')
-              .onChange((value: string): void => { this.draft = value; })
-            Button(this.isGenerating() ? '停止' : '发送')
-              .width(64)
-              .height(48)
-              .enabled(this.isGenerating() || this.draft.trim().length > 0 || this.draftAttachments.length > 0)
-              .backgroundColor(this.isGenerating() ? this.palette.accent : this.palette.primary)
-              .fontColor('#FFFFFF')
-              .borderRadius(TangbaoTokens.radius.card)
-              .accessibilityText(this.isGenerating() ? '停止生成' : '发送消息')
-              .onClick((): void => { this.runPageAction(this.sendOrStop()); })
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Bottom)
+        Column() {
+          this.composerPanel()
         }
         .width('100%')
-        .padding(TangbaoTokens.space.lg)
-        .backgroundColor(this.palette.surface)
-        .border({ width: 1, color: this.palette.outline })
+        .padding({ left: TangbaoTokens.space.lg, right: TangbaoTokens.space.lg, top: TangbaoTokens.space.xs, bottom: TangbaoTokens.space.sm })
     }
     .width('100%')
     .height('100%')

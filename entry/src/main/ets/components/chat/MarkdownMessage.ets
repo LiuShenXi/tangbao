@@ -1,5 +1,4 @@
-import { answerDetails, markdownRenderPlan, canRestartMessage } from '../../application/chat/ChatUiContracts';
-import { SugarWrapperRibbon } from '../common/SugarWrapperRibbon';
+import { answerDetails, ChatFailureAction, markdownRenderPlan, canRestartMessage } from '../../application/chat/ChatUiContracts';
 import { TangbaoPalette, TangbaoTokens, scaledTextSize } from '../../design/DesignTokens';
 import { ChatMessage } from '../../domain/chat/ChatEntities';
 import { CJMarkdown, MarkdownConfiguration, MarkdownPlugin } from '@cangjie-tpc/markdown_hybrid';
@@ -19,9 +18,13 @@ export struct MarkdownMessage {
   @Prop reducedMotion: boolean = false;
   @Prop isActive: boolean = false;
   @Prop activeStatus: string = '';
+  @Prop retryableFailure: boolean = false;
+  @Prop failureMessage: string = '';
+  @Prop failureAction: ChatFailureAction = 'none';
   @BuilderParam onCopy: (text: string) => void = this.noopCopy;
   @BuilderParam onOpenLink: (url: string) => void = this.noopLink;
   @BuilderParam onRestart: (messageId: string) => void = this.noopRestart;
+  @BuilderParam onSettings: () => void = this.noopSettings;
   @State detailsVisible: boolean = false;
 
   private markdownConfig(): MarkdownConfiguration {
@@ -41,6 +44,9 @@ export struct MarkdownMessage {
   @Builder
   private noopRestart(_messageId: string): void {}
 
+  @Builder
+  private noopSettings(): void {}
+
   private markdownContent(): string {
     return markdownRenderPlan(this.message).content;
   }
@@ -51,6 +57,11 @@ export struct MarkdownMessage {
 
   private incremental(): boolean {
     return markdownRenderPlan(this.message).incrementalAnalysis;
+  }
+
+  /** ArkUI applies fp scaling itself; avoid multiplying the linked scale again. */
+  private textSize(baseSize: number): number {
+    return scaledTextSize(baseSize, 1);
   }
 
   private safePlugin(): MarkdownPlugin {
@@ -73,17 +84,127 @@ export struct MarkdownMessage {
     return plugin;
   }
 
+  private assistantModelName(): string {
+    return this.message.modelKind === 'sol' ? 'Sol' : 'Terra';
+  }
+
+  @Builder
+  private brandMark(): void {
+    Stack({ alignContent: Alignment.Center }) {
+      Row()
+        .width(18)
+        .height(18)
+        .backgroundColor(this.palette.primary)
+        .borderRadius(6)
+      Path()
+        .width(10)
+        .height(10)
+        .commands('M1.2 1.2 H8.8 V8.8 H1.2 Z M3 3.4 H7 M3 5.8 H5.7')
+        .fillOpacity(0)
+        .stroke('#FFFFFF')
+        .strokeWidth(1.1)
+    }
+    .width(18)
+    .height(18)
+  }
+
+  @Builder
+  private assistantIdentity(): void {
+    Row({ space: TangbaoTokens.space.xs }) {
+      this.brandMark()
+      Text('糖包')
+        .fontSize(this.textSize(13))
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.palette.textPrimary)
+        .maxFontScale(1.6)
+      Text(this.assistantModelName())
+        .fontSize(this.textSize(11))
+        .fontColor(this.palette.textSecondary)
+        .maxFontScale(1.6)
+    }
+    .height(24)
+    .alignItems(VerticalAlign.Center)
+    .accessibilityText('助手糖包，' + this.assistantModelName())
+  }
+
+  @Builder
+  private quietAction(label: string, accessibilityLabel: string, action: () => void): void {
+    Button(label)
+      .height(TangbaoTokens.control.compactTouchTarget)
+      .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
+      .backgroundColor(Color.Transparent)
+      .fontColor(this.palette.textSecondary)
+      .fontSize(this.textSize(TangbaoTokens.type.caption))
+      .borderRadius(TangbaoTokens.radius.chip)
+      .accessibilityText(accessibilityLabel)
+      .onClick(action)
+  }
+
+  @Builder
+  private liveStatus(): void {
+    Row({ space: TangbaoTokens.space.xs }) {
+      Row({ space: 3 }) {
+        Row()
+          .width(6)
+          .height(6)
+          .backgroundColor(this.palette.primary)
+          .borderRadius(TangbaoTokens.radius.pill)
+        Row()
+          .width(6)
+          .height(6)
+          .backgroundColor(this.palette.ribbon)
+          .borderRadius(TangbaoTokens.radius.pill)
+        Row()
+          .width(6)
+          .height(6)
+          .backgroundColor(this.palette.primarySoft)
+          .borderRadius(TangbaoTokens.radius.pill)
+      }
+      .width(24)
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
+      Text(this.activeStatus)
+        .fontSize(this.textSize(TangbaoTokens.type.caption))
+        .fontColor(this.palette.textSecondary)
+        .maxFontScale(2)
+    }
+    .height(28)
+    .accessibilityText(this.activeStatus)
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  private failureStatus(): void {
+    Row({ space: TangbaoTokens.space.sm }) {
+      Row()
+        .width(8)
+        .height(8)
+        .backgroundColor(this.palette.accent)
+        .borderRadius(TangbaoTokens.radius.pill)
+      Text(this.failureMessage)
+        .layoutWeight(1)
+        .fontSize(this.textSize(TangbaoTokens.type.caption))
+        .fontColor(this.palette.accent)
+        .lineHeight(20)
+        .maxFontScale(2)
+        .accessibilityText(this.failureMessage)
+      if (this.failureAction === 'retry') {
+        this.quietAction('重试', '重试回答', (): void => { this.onRestart(this.message.id); })
+      } else if (this.failureAction === 'settings') {
+        this.quietAction('去设置', '前往设置检查配置', (): void => { this.onSettings(); })
+      }
+    }
+    .width('100%')
+    .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.xs })
+    // The approved failure state is a restrained berry strip, distinct from the lavender composer.
+    .backgroundColor('#FFF1F4')
+    .borderRadius(TangbaoTokens.radius.chip)
+    .alignItems(VerticalAlign.Center)
+  }
+
   build() {
     Column({ space: TangbaoTokens.space.sm }) {
-      if (this.isActive) {
-        SugarWrapperRibbon({ palette: this.palette, reducedMotion: this.reducedMotion });
-        if (this.activeStatus.length > 0) {
-          Text(this.activeStatus)
-            .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
-            .fontColor(this.palette.textSecondary)
-            .accessibilityText(this.activeStatus)
-        }
-      }
+      this.assistantIdentity()
 
       if (this.markdownContent().length > 0) {
         CJMarkdown({
@@ -96,42 +217,34 @@ export struct MarkdownMessage {
         })
           .width('100%')
           .accessibilityText('助手回答')
-      } else if (this.isActive && this.activeStatus.length === 0) {
-        Text('正在生成')
-          .fontSize(scaledTextSize(TangbaoTokens.type.body, this.systemFontScale))
-          .fontColor(this.palette.textSecondary)
       }
 
-      if (this.message.text.length > 0 || canRestartMessage(this.message)) {
+      // Preserve the already-streamed answer above its compact in-progress status.
+      if (this.isActive && this.activeStatus.length > 0) {
+        this.liveStatus()
+      }
+
+      if (this.failureMessage.length > 0) {
+        this.failureStatus()
+      }
+
+      if (this.message.text.length > 0 ||
+        (canRestartMessage(this.message, this.retryableFailure) && this.failureAction !== 'retry' &&
+          this.failureAction !== 'settings')) {
         Row({ space: TangbaoTokens.space.xs }) {
           if (this.message.text.length > 0) {
-            Button('复制')
-              .height(40)
-              .backgroundColor(this.palette.surfaceMuted)
-              .fontColor(this.palette.primary)
-              .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
-              .borderRadius(TangbaoTokens.radius.chip)
-              .accessibilityText('复制回答')
-              .onClick((): void => { this.onCopy(this.message.text); })
+            this.quietAction('复制', '复制回答', (): void => { this.onCopy(this.message.text); })
           }
-          if (canRestartMessage(this.message)) {
-            Button(this.message.status === 'completed' ? '重新生成' : '重试')
-              .height(40)
-              .backgroundColor(this.palette.surfaceMuted)
-              .fontColor(this.palette.primary)
-              .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
-              .borderRadius(TangbaoTokens.radius.chip)
-              .accessibilityText(this.message.status === 'completed' ? '重新生成回答' : '重试回答')
-              .onClick((): void => { this.onRestart(this.message.id); })
+          if (canRestartMessage(this.message, this.retryableFailure) && this.failureAction !== 'settings') {
+            this.quietAction(this.message.status === 'failed' ? '重试' : '重新生成',
+              this.message.status === 'failed' ? '重试回答' : '重新生成回答',
+              (): void => { this.onRestart(this.message.id); })
           }
-          Button(this.detailsVisible ? '收起详情' : '详情')
-            .height(40)
-            .backgroundColor(this.palette.surfaceMuted)
-            .fontColor(this.palette.textSecondary)
-            .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
-              .borderRadius(TangbaoTokens.radius.chip)
-              .accessibilityText(this.detailsVisible ? '收起回答详情' : '显示回答详情')
-            .onClick((): void => { this.detailsVisible = !this.detailsVisible; })
+          if (this.message.text.length > 0) {
+            this.quietAction(this.detailsVisible ? '收起详情' : '详情',
+              this.detailsVisible ? '收起回答详情' : '显示回答详情',
+              (): void => { this.detailsVisible = !this.detailsVisible; })
+          }
         }
         .width('100%')
       }
@@ -139,7 +252,7 @@ export struct MarkdownMessage {
       if (this.detailsVisible) {
         Text(answerDetails(this.message))
           .width('100%')
-          .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
+          .fontSize(this.textSize(TangbaoTokens.type.caption))
           .fontColor(this.palette.textSecondary)
           .lineHeight(20)
           .maxFontScale(2)
@@ -147,10 +260,6 @@ export struct MarkdownMessage {
       }
     }
     .width('100%')
-    .padding(TangbaoTokens.space.lg)
-    .backgroundColor(this.palette.surface)
-    .borderRadius(TangbaoTokens.radius.card)
-    .border({ width: 1, color: this.palette.outline })
     .alignItems(HorizontalAlign.Start)
   }
 }

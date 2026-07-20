@@ -31,7 +31,7 @@ export interface ResponsesReasoningDto {
 }
 
 export interface ResponsesInputPartDto {
-  type: 'input_text' | 'input_image';
+  type: 'input_text' | 'input_image' | 'output_text';
   text?: string;
   image_url?: string;
   detail?: 'auto';
@@ -141,7 +141,7 @@ function historyInput(history: Array<ChatMessage>): Array<ResponsesInputMessageD
     const message = selected[index];
     result.push({
       role: message.role,
-      content: [textPart(message.text)]
+      content: [message.role === 'assistant' ? outputTextPart(message.text) : textPart(message.text)]
     });
   }
   return result;
@@ -149,6 +149,10 @@ function historyInput(history: Array<ChatMessage>): Array<ResponsesInputMessageD
 
 function textPart(text: string): ResponsesInputPartDto {
   return { type: 'input_text', text: text };
+}
+
+function outputTextPart(text: string): ResponsesInputPartDto {
+  return { type: 'output_text', text: text };
 }
 
 function isSafeModelId(value: string): boolean {

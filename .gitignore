@@ -5,6 +5,7 @@
 .hvigor/
 .hvigor-phase-*/
 .ohos/
+/.idea/
 node_modules/
 oh_modules/
 

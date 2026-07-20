@@ -1,6 +1,6 @@
 import { relationalStore } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
-import { fileIo } from '@kit.CoreFileKit';
+import { fileIo, fileUri } from '@kit.CoreFileKit';
 import abilityDelegatorRegistry from '@ohos.app.ability.abilityDelegatorRegistry';
 import { describe, it } from '@ohos/hypium';
 import { AttachmentCleanupWorker } from '../../../main/ets/infrastructure/persistence/AttachmentCleanupWorker';
@@ -19,13 +19,13 @@ import {
 
 /**
  * API 24 emulator smoke for the actual production adapters. It starts from a
- * temporary v2 database with legacy attachment rows, then removes its
+ * temporary user-version-zero database with partially migrated rows, then removes its
  * entire database and attachment file in finally. It neither reads nor alters
  * the application's normal Tangbao database.
  */
 export function platformPersistenceSmokeSuite(): void {
   describe('Tangbao relational persistence smoke', () => {
-    it('repairs a partial v1 store and cleans a complete temporary chat turn', 0, async () => {
+    it('repairs a user-version-zero partial store and cleans a complete temporary chat turn', 0, async () => {
       const context = abilityDelegatorRegistry.getAbilityDelegator().getAppContext();
       const suffix = Date.now().toString();
       const databaseName = 'tangbao.phase_d_rdb_smoke.' + suffix + '.db';
@@ -41,7 +41,7 @@ export function platformPersistenceSmokeSuite(): void {
       };
       let temporaryFileCreated = false;
       try {
-        await seedLegacyVersionTwoStore(context, config, suffix);
+        await seedVersionZeroPartialStore(context, config, suffix);
         await createTemporaryAttachmentFile(context.filesDir, attachmentAbsolutePath);
         temporaryFileCreated = true;
 
@@ -53,7 +53,11 @@ export function platformPersistenceSmokeSuite(): void {
         await database.initialize();
 
         const preserved = await repository.getSession('phase-d-preserved-' + suffix);
-        assertCondition(preserved !== undefined, 'Ensuring v2 to v3 must preserve pre-existing rows.');
+        const preservedMessages = await repository.listMessages('phase-d-preserved-' + suffix);
+        assertCondition(
+          preserved !== undefined && preservedMessages.length === 1 && preservedMessages[0].id === 'phase-d-preserved-message-' + suffix,
+          'Repairing a version-zero partial migration must preserve existing session and message rows.'
+        );
 
         await repository.createStreamingTurn(
           session(sessionId, 10),
@@ -108,10 +112,51 @@ export function platformPersistenceSmokeSuite(): void {
         await relationalStore.deleteRdbStore(context, config);
       }
     });
+    it('stages an isolated picker-style URI through async file copy with size validation', 0, async () => {
+      const context = abilityDelegatorRegistry.getAbilityDelegator().getAppContext();
+      const suffix = Date.now().toString();
+      const sourcePath = context.filesDir + '/tangbao.phase_h_picker_source.' + suffix + '.tmp';
+      const store = new AttachmentFileStore(context);
+      let stagedPath: string | undefined = undefined;
+      let sourceCreated = false;
+      try {
+        await createTemporaryAttachmentFile(context.filesDir, sourcePath);
+        sourceCreated = true;
+        const sourceSize = (await fileIo.stat(sourcePath)).size;
+        const staged = await store.copyPickerUri(
+          fileUri.getUriFromPath(sourcePath),
+          'picker-session-' + suffix,
+          'picker-copy-' + suffix
+        );
+        stagedPath = staged.relativePath;
+        const stagedSize = (await fileIo.stat(staged.absolutePath)).size;
+        assertCondition(
+          sourceSize > 0 && stagedSize === sourceSize,
+          'A picker URI must copy asynchronously into owned staging with the exact source size.'
+        );
+      } finally {
+        let cleanupFailed = false;
+        if (stagedPath !== undefined) {
+          try {
+            await store.remove(stagedPath);
+          } catch (_) {
+            cleanupFailed = true;
+          }
+        }
+        if (sourceCreated && await fileIo.access(sourcePath)) {
+          try {
+            await fileIo.unlink(sourcePath);
+          } catch (_) {
+            cleanupFailed = true;
+          }
+        }
+        assertCondition(!cleanupFailed, 'Temporary picker-copy smoke files could not be removed.');
+      }
+    });
   });
 }
 
-async function seedLegacyVersionTwoStore(context: common.Context, config: relationalStore.StoreConfig, suffix: string): Promise<void> {
+async function seedVersionZeroPartialStore(context: common.Context, config: relationalStore.StoreConfig, suffix: string): Promise<void> {
   const store = await relationalStore.getRdbStore(context, config);
   try {
     await store.executeSql(
@@ -121,13 +166,17 @@ async function seedLegacyVersionTwoStore(context: common.Context, config: relati
       "CREATE TABLE messages (id TEXT PRIMARY KEY NOT NULL, session_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL, model_kind TEXT NULL, model_id TEXT NULL, reasoning_effort TEXT NULL, input_tokens INTEGER NULL, output_tokens INTEGER NULL, total_tokens INTEGER NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, stream_owner TEXT NULL)"
     );
     await store.executeSql(
-      "CREATE TABLE attachments (id TEXT PRIMARY KEY NOT NULL, message_id TEXT NOT NULL, origin TEXT NOT NULL, mime_type TEXT NOT NULL, normalized_path TEXT NOT NULL, created_at INTEGER NOT NULL)"
+      "CREATE TABLE attachments (id TEXT PRIMARY KEY NOT NULL, message_id TEXT NOT NULL, origin TEXT NOT NULL, mime_type TEXT NOT NULL, normalized_path TEXT NOT NULL, thumbnail_path TEXT NULL, width INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)"
     );
     await store.executeSql(
       'INSERT INTO sessions (id, title, model_kind, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
       ['phase-d-preserved-' + suffix, 'preserved', 'terra', 1, 1]
     );
-    await store.executeSql('PRAGMA user_version = 2');
+    await store.executeSql(
+      'INSERT INTO messages (id, session_id, role, text, status, model_kind, model_id, reasoning_effort, input_tokens, output_tokens, total_tokens, created_at, updated_at, stream_owner) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ['phase-d-preserved-message-' + suffix, 'phase-d-preserved-' + suffix, 'user', 'preserved', 'completed', 'terra', 'temporary-model', 'medium', 1, 1, 2, 1, 1, 'legacy-owner']
+    );
+    await store.executeSql('PRAGMA user_version = 0');
   } finally {
     await store.close();
   }

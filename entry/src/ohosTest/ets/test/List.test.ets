@@ -10,6 +10,7 @@ import { USAGE_STATISTICS_CONTRACT_CASES } from './UsageStatisticsContractCases'
 import { MEDIA_CONTRACT_CASES } from './MediaContractCases';
 import { platformSecuritySmokeSuite } from './PlatformSecuritySmoke.test';
 import { platformPersistenceSmokeSuite } from './PlatformPersistenceSmoke.test';
+import { platformMediaSmokeSuite } from './PlatformMediaSmoke.test';
 
 export default function domainContractSuite(): void {
   describe('Tangbao domain contracts', () => {
@@ -82,4 +83,5 @@ export default function domainContractSuite(): void {
   });
   platformSecuritySmokeSuite();
   platformPersistenceSmokeSuite();
+  platformMediaSmokeSuite();
 }

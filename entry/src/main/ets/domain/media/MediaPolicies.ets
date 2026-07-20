@@ -2,7 +2,8 @@
 export const MAX_DRAFT_ATTACHMENTS: number = 4;
 export const NORMALIZED_MAX_EDGE: number = 2048;
 export const THUMBNAIL_MAX_EDGE: number = 288;
-export const MAX_NORMALIZED_IMAGE_BYTES: number = 2 * 1024 * 1024;
+/** Keeps one Base64 image request comfortably below common proxy/body limits. */
+export const MAX_NORMALIZED_IMAGE_BYTES: number = 512 * 1024;
 export const INITIAL_JPEG_QUALITY: number = 82;
 export const MIN_JPEG_QUALITY: number = 52;
 export const JPEG_QUALITY_STEP: number = 10;

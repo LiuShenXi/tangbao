@@ -10,6 +10,13 @@ import {
 import { AttachmentDraftService } from '../../../main/ets/application/media/AttachmentDraftService';
 import { MediaAcquisitionService } from '../../../main/ets/application/media/MediaAcquisitionService';
 import { ImageNormalizer } from '../../../main/ets/infrastructure/media/ImageNormalizer';
+import { parseImageOrientation } from '../../../main/ets/infrastructure/media/ImageOrientationPolicy';
+import { readExactFileBytes, SyncFileChunkReader } from '../../../main/ets/infrastructure/media/SyncFileReadPolicy';
+import {
+  AsyncFileChunkReader,
+  AsyncFileChunkWriter,
+  copyBoundedAsyncBytes
+} from '../../../main/ets/infrastructure/persistence/AsyncFileCopyPolicy';
 import {
   DecodedImage,
   ImageCodecGateway,
@@ -35,6 +42,51 @@ class FakePicker implements SystemMediaPickerGateway {
   async captureImage(_sessionId: string): Promise<MediaPickerOutcome> {
     this.cameraCalls += 1;
     return this.cameraOutcome;
+  }
+}
+
+class PartialChunkReader implements AsyncFileChunkReader {
+  readonly bufferSizes: Array<number> = [];
+  private readonly reads: Array<number>;
+
+  constructor(reads: Array<number>) {
+    this.reads = reads.slice();
+  }
+
+  async read(buffer: ArrayBuffer): Promise<number> {
+    this.bufferSizes.push(buffer.byteLength);
+    const next = this.reads.shift();
+    return next === undefined ? 0 : next;
+  }
+}
+
+class PartialChunkWriter implements AsyncFileChunkWriter {
+  readonly operations: Array<string> = [];
+  readonly maximumWrite: number;
+  totalWritten: number = 0;
+
+  constructor(maximumWrite: number) {
+    this.maximumWrite = maximumWrite;
+  }
+
+  async write(_buffer: ArrayBuffer, offset: number, length: number): Promise<number> {
+    this.operations.push(offset.toString() + ':' + length.toString());
+    const written = Math.min(this.maximumWrite, length);
+    this.totalWritten += written;
+    return written;
+  }
+}
+
+class ExactChunkReader implements SyncFileChunkReader {
+  private readonly chunks: Array<ArrayBuffer>;
+
+  constructor(chunks: Array<ArrayBuffer>) {
+    this.chunks = chunks.slice();
+  }
+
+  read(_maximumBytes: number): ArrayBuffer {
+    const next = this.chunks.shift();
+    return next === undefined ? new ArrayBuffer(0) : next;
   }
 }
 
@@ -145,6 +197,31 @@ export function verifyRemainingCapacityAndExifPolicies(): void {
     orientationSeven.rotateDegrees === 90 && !orientationSeven.flipHorizontal && orientationSeven.flipVertical,
     'EXIF transpose (5) and transverse (7) must retain their distinct transforms.'
   );
+  assertCondition(
+    parseImageOrientation('Top-left') === 1 && parseImageOrientation('Right-top') === 6 &&
+      parseImageOrientation('Left-bottom') === 8 && parseImageOrientation('7') === 7 &&
+      parseImageOrientation(' 7 ') === 7 && parseImageOrientation('7garbage') === undefined &&
+      parseImageOrientation('Unknown Value 9') === undefined,
+    'HarmonyOS orientation strings, numeric compatibility values, and unknown values must map exactly.'
+  );
+}
+
+export function verifyRequestImageReadsEveryShortChunk(): void {
+  const bytes = readExactFileBytes(new ExactChunkReader([
+    new Uint8Array([1, 2]).buffer,
+    new Uint8Array([3]).buffer,
+    new Uint8Array([4, 5]).buffer
+  ]), 5);
+  assertCondition(
+    Array.from(new Uint8Array(bytes)).join(',') === '1,2,3,4,5',
+    'Request image encoding must concatenate short reads without zero-filled unread tails.'
+  );
+  try {
+    readExactFileBytes(new ExactChunkReader([new Uint8Array([1]).buffer, new ArrayBuffer(0)]), 2);
+  } catch (_) {
+    return;
+  }
+  throw new Error('An incomplete normalized image read must be rejected before Base64 encoding.');
 }
 
 export async function verifyPickerCameraCancelAndLimitMapping(): Promise<void> {
@@ -170,6 +247,30 @@ export async function verifyPickerCameraCancelAndLimitMapping(): Promise<void> {
   const full = await service.pickPhotos('session-a', 4);
   assertCondition(full.kind === 'limitReached' && picker.photoMaximums.length === 1,
     'The fifth image must not invoke the system photo picker.');
+}
+
+export async function verifyPickerStagingCopiesBoundedAsyncPartialIo(): Promise<void> {
+  const reader = new PartialChunkReader([3, 4, 2, 0]);
+  const writer = new PartialChunkWriter(2);
+  const copied = await copyBoundedAsyncBytes(reader, writer, 16, 4);
+  assertCondition(
+    copied === 9 && writer.totalWritten === 9 && reader.bufferSizes.length === 4 &&
+      reader.bufferSizes[0] === 4 && writer.operations[0] === '0:3' && writer.operations[1] === '2:1',
+    'Picker staging must bound each asynchronous read and finish partial writes before reading the next chunk.'
+  );
+
+  const overflowReader = new PartialChunkReader([4, 3]);
+  const overflowWriter = new PartialChunkWriter(4);
+  try {
+    await copyBoundedAsyncBytes(overflowReader, overflowWriter, 6, 4);
+  } catch (_) {
+    assertCondition(
+      overflowWriter.totalWritten === 4,
+      'A picker source that crosses the staging limit must stop before writing its overflowing chunk.'
+    );
+    return;
+  }
+  throw new Error('Picker staging must reject a source larger than its explicit bound.');
 }
 
 export async function verifyStagingCleanupAfterPartialNormalisationFailure(): Promise<void> {
@@ -245,12 +346,12 @@ export async function verifyNormalizerStopsAtTwoMiBCap(): Promise<void> {
     await new ImageNormalizer(new FakeCodec(dimensions(2048, 2048), undefined, false, sizes), files)
       .normalize(staged('too-large', 'photo'), 'session-a');
   } catch (error) {
-    assertCondition(error instanceof MediaFailure && error.code === 'image_invalid', 'Images that remain over 2 MiB must be rejected safely.');
+    assertCondition(error instanceof MediaFailure && error.code === 'image_invalid', 'Images that remain over the bounded request cap must be rejected safely.');
     assertCondition(files.writes.length === 0 && files.removed.indexOf('attachments/staging/too-large.tmp') >= 0,
       'An over-cap image must not leave a final output file.');
     return;
   }
-  throw new Error('The 2 MiB cap must be enforced.');
+  throw new Error('The bounded request-image cap must be enforced.');
 }
 
 export async function verifyDraftStateRemovesAndFinalizesOnlyCurrentAttachments(): Promise<void> {
@@ -332,9 +433,11 @@ export interface MediaContractCase {
 export const MEDIA_CONTRACT_CASES: Array<MediaContractCase> = [
   { name: 'calculates remaining image slots and maps EXIF 5/7', verify: verifyRemainingCapacityAndExifPolicies },
   { name: 'maps picker/camera cancellation, success, failure, and fifth-image prevention', verify: verifyPickerCameraCancelAndLimitMapping },
+  { name: 'copies picker URI data with bounded async partial I/O', verify: verifyPickerStagingCopiesBoundedAsyncPartialIo },
+  { name: 'reads normalized request images completely across short reads', verify: verifyRequestImageReadsEveryShortChunk },
   { name: 'cleans staged and partial files after normalization failure', verify: verifyStagingCleanupAfterPartialNormalisationFailure },
   { name: 'normalizes EXIF JPEGs with bounded retries and thumbnail metadata', verify: verifyNormalizerAppliesExifBoundsRetriesAndThumbnailMetadata },
   { name: 'preserves alpha as PNG and rejects corrupt local input', verify: verifyNormalizerPreservesAlphaAndRejectsUnsafeInputs },
-  { name: 'enforces the per-image two MiB output cap', verify: verifyNormalizerStopsAtTwoMiBCap },
+  { name: 'enforces the per-image request output cap', verify: verifyNormalizerStopsAtTwoMiBCap },
   { name: 'keeps attachment draft state local and finalizes associations', verify: verifyDraftStateRemovesAndFinalizesOnlyCurrentAttachments }
 ];

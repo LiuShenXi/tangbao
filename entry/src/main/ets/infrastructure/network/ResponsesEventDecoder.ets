@@ -12,6 +12,12 @@ export interface ResponsesDecodeResult {
   events: Array<ResponseStreamEvent>;
   /** Sanitized event type only; callers must never retain the raw payload. */
   unknownType?: string;
+  /**
+   * A validated output_text.done event was seen. This is intentionally separate
+   * from the domain event union because only the transport needs it to handle
+   * a clean 2xx close when NetworkKit misses the trailing completion frame.
+   */
+  outputTextDone?: boolean;
 }
 
 /**
@@ -22,6 +28,7 @@ export interface ResponsesDecodeResult {
 export class ResponsesEventDecoder {
   private readonly messageId: string;
   private started: boolean = false;
+  private receivedTextDelta: boolean = false;
   private reasoningVisible: boolean = false;
   private readonly sources: Array<SearchSource> = [];
   private readonly sourceIndexes: Map<string, number> = new Map<string, number>();
@@ -83,12 +90,24 @@ export class ResponsesEventDecoder {
     if (delta === undefined || delta.length === 0) {
       return { events: [] };
     }
+    this.receivedTextDelta = true;
     return { events: [{ kind: 'textDelta', delta: delta }] };
   }
 
   private decodeTextDone(record: JsonRecord): ResponsesDecodeResult {
+    const events: Array<ResponseStreamEvent> = [];
+    const text = readString(record, 'text');
+    // A few compatible Responses implementations send only the final text on
+    // output_text.done. Preserve it exactly once when no delta was received.
+    if (!this.receivedTextDelta && text !== undefined && text.length > 0) {
+      this.receivedTextDelta = true;
+      events.push({ kind: 'textDelta', delta: text });
+    }
     const sources = this.addAnnotations(readArray(record, 'annotations'));
-    return sources === undefined ? { events: [] } : { events: [{ kind: 'searchSources', sources: sources }] };
+    if (sources !== undefined) {
+      events.push({ kind: 'searchSources', sources: sources });
+    }
+    return { events: events, outputTextDone: true };
   }
 
   private decodeOutputItem(item: JsonRecord | undefined): ResponsesDecodeResult {

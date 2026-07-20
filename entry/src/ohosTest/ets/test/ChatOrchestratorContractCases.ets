@@ -6,6 +6,8 @@ import {
   ScheduledChatUiUpdate
 } from '../../../main/ets/application/chat/ChatOrchestrator';
 import { appError } from '../../../main/ets/domain/common/AppError';
+import { MediaFailure } from '../../../main/ets/domain/media/MediaPolicies';
+import { PreferencesFailure } from '../../../main/ets/infrastructure/preferences/PreferencePolicy';
 import {
   Attachment,
   ChatMessage,
@@ -116,6 +118,7 @@ class FakeNetwork implements ResponsesNetworkPort {
 class FakeSettings implements ChatRuntimeSettingsPort {
   readonly saved: Array<ModelSelection> = [];
   private readonly settings: ChatRuntimeSettings;
+  failLoad = false;
 
   constructor() {
     this.settings = {
@@ -128,6 +131,9 @@ class FakeSettings implements ChatRuntimeSettingsPort {
   }
 
   async load(): Promise<ChatRuntimeSettings> {
+    if (this.failLoad) {
+      throw new PreferencesFailure('storage_failure');
+    }
     return {
       baseUrl: this.settings.baseUrl,
       profiles: [copyProfile(this.settings.profiles[0]), copyProfile(this.settings.profiles[1])],
@@ -151,6 +157,7 @@ class FakeSettings implements ChatRuntimeSettingsPort {
 class FakeAttachmentDraft implements ComposerAttachmentDraftPort {
   private sessionId: string | undefined = undefined;
   private attachments: Array<NormalizedImage> = [];
+  failFinalize = false;
 
   async begin(sessionId: string): Promise<void> {
     this.sessionId = sessionId;
@@ -189,6 +196,9 @@ class FakeAttachmentDraft implements ComposerAttachmentDraftPort {
   }
 
   finalize(messageId: string): FinalizedAttachmentDraft {
+    if (this.failFinalize) {
+      throw new MediaFailure('image_invalid');
+    }
     const sessionId = this.sessionId;
     if (sessionId === undefined) {
       throw new Error('missing draft session');
@@ -261,6 +271,25 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
   clearCount = 0;
   restartAllowed = true;
   failCreate = false;
+  failFinalize = false;
+  recoverCount = 0;
+  finalizationStarted = false;
+  private finalizationGate: Promise<void> = Promise.resolve();
+  private releaseFinalization: (() => void) | undefined = undefined;
+
+  blockFinalization(): void {
+    this.finalizationStarted = false;
+    this.finalizationGate = new Promise<void>((resolve: () => void): void => {
+      this.releaseFinalization = resolve;
+    });
+  }
+
+  unblockFinalization(): void {
+    if (this.releaseFinalization !== undefined) {
+      this.releaseFinalization();
+      this.releaseFinalization = undefined;
+    }
+  }
 
   async listSessions(): Promise<Array<ChatSession>> {
     const result: Array<ChatSession> = [];
@@ -347,11 +376,47 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
     return true;
   }
 
-  async checkpointAssistantDraft(messageId: string, _ownerId: string, _text: string, _updatedAt: number): Promise<void> {
+  async checkpointAssistantDraft(messageId: string, _ownerId: string, text: string, updatedAt: number): Promise<void> {
+    for (const sessionId of this.messages.keys()) {
+      const messages = this.messages.get(sessionId) ?? [];
+      const next: Array<ChatMessage> = [];
+      let changed = false;
+      for (let index = 0; index < messages.length; index += 1) {
+        const message = messages[index];
+        if (message.id === messageId && message.role === 'assistant' && message.status === 'streaming') {
+          next.push({
+            id: message.id,
+            sessionId: message.sessionId,
+            role: message.role,
+            text: text,
+            status: message.status,
+            modelKind: message.modelKind,
+            modelId: message.modelId,
+            reasoningEffort: message.reasoningEffort,
+            inputTokens: message.inputTokens,
+            outputTokens: message.outputTokens,
+            totalTokens: message.totalTokens,
+            createdAt: message.createdAt,
+            updatedAt: updatedAt
+          });
+          changed = true;
+        } else {
+          next.push(message);
+        }
+      }
+      if (changed) {
+        this.messages.set(sessionId, next);
+      }
+    }
     this.events.push('checkpoint:' + messageId);
   }
 
   async finalizeAssistant(message: ChatMessage, sources: Array<SearchSource>, activities: Array<ToolActivity>, _ownerId: string): Promise<void> {
+    this.finalizationStarted = true;
+    await this.finalizationGate;
+    if (this.failFinalize) {
+      throw new Error('fixture finalization failure');
+    }
     this.finalizedSources = sources.slice();
     for (let index = this.sources.length - 1; index >= 0; index -= 1) {
       if (this.sources[index].messageId === message.id) {
@@ -371,7 +436,39 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
     this.events.push('final:' + message.status);
   }
 
-  async recoverInterruptedStreams(): Promise<number> { return 0; }
+  async recoverInterruptedStreams(): Promise<number> {
+    let recovered = 0;
+    for (const sessionId of this.messages.keys()) {
+      const messages = this.messages.get(sessionId) ?? [];
+      const next: Array<ChatMessage> = [];
+      for (let index = 0; index < messages.length; index += 1) {
+        const message = messages[index];
+        if (message.role === 'assistant' && message.status === 'streaming') {
+          next.push({
+            id: message.id,
+            sessionId: message.sessionId,
+            role: message.role,
+            text: message.text,
+            status: 'interrupted',
+            modelKind: message.modelKind,
+            modelId: message.modelId,
+            reasoningEffort: message.reasoningEffort,
+            inputTokens: message.inputTokens,
+            outputTokens: message.outputTokens,
+            totalTokens: message.totalTokens,
+            createdAt: message.createdAt,
+            updatedAt: message.updatedAt
+          });
+          recovered += 1;
+        } else {
+          next.push(message);
+        }
+      }
+      this.messages.set(sessionId, next);
+    }
+    this.recoverCount += 1;
+    return recovered;
+  }
 }
 
 interface Fixture {
@@ -481,6 +578,86 @@ export async function verifyF3MapsFailureToSafeManualRetryState(): Promise<void>
   await settle();
   const snapshot = value.orchestrator.getSnapshot();
   assertCondition(snapshot.request.phase === 'failed' && snapshot.request.error?.kind === 'authentication' && snapshot.messages[1].status === 'failed', 'Provider failures must become safe terminal states with manual retry only.');
+  assertCondition(
+    !await value.orchestrator.restartAssistant(snapshot.messages[1].id),
+    'Authentication and other non-retryable failures must not repeat the same request.'
+  );
+}
+
+export async function verifyF3TerminalPersistenceBlocksStaleReloadAndNextSend(): Promise<void> {
+  const value = fixture();
+  let publishedPhase = value.orchestrator.getSnapshot().request.phase;
+  value.orchestrator.subscribe((state): void => {
+    publishedPhase = state.request.phase;
+  });
+  await value.orchestrator.send({ text: 'first turn' });
+  await settle();
+  value.network.emit({ kind: 'textDelta', delta: 'visible answer' });
+  await settle();
+  value.repository.blockFinalization();
+  value.network.emit({ kind: 'completed' });
+  await settle();
+  value.scheduler.fireAll();
+  const terminal = value.orchestrator.getSnapshot();
+  const sessionId = terminal.session?.id ?? '';
+  assertCondition(
+    value.repository.finalizationStarted && terminal.messages[1].text === 'visible answer' &&
+      terminal.messages[1].status === 'streaming' && (value.repository.messages.get(sessionId) ?? [])[1].status === 'streaming',
+    'The visible streamed answer must remain non-terminal while the repository deliberately remains stale.'
+  );
+  assertCondition(
+    publishedPhase !== 'completed',
+    'A queued streaming UI task must not publish terminal idle state before final persistence settles.'
+  );
+  assertCondition(
+    !await value.orchestrator.openSession(sessionId) && !await value.orchestrator.send({ text: 'must wait' }),
+    'Session reload and the next send must remain gated until terminal persistence settles.'
+  );
+  value.repository.unblockFinalization();
+  await settle();
+  assertCondition(
+    publishedPhase === 'completed' && (value.repository.messages.get(sessionId) ?? [])[1].status === 'completed' &&
+      await value.orchestrator.send({ text: 'second turn' }),
+    'After finalization, the completed row must be durable before the next turn is accepted.'
+  );
+}
+
+export async function verifyF3TerminalPersistenceFailureRecoversDurableInterruptedAnswer(): Promise<void> {
+  const value = fixture();
+  value.repository.failFinalize = true;
+  assertCondition(value.repository.failFinalize, 'The fixture must enable terminal persistence failure before sending.');
+  await value.orchestrator.send({ text: 'keep the answer visible' });
+  await settle();
+  value.network.emit({ kind: 'textDelta', delta: 'answer retained after local save failure' });
+  value.network.emit({ kind: 'completed' });
+  await settle();
+
+  const terminal = value.orchestrator.getSnapshot();
+  const sessionId = terminal.session?.id ?? '';
+  const durable = value.repository.messages.get(sessionId) ?? [];
+  assertCondition(
+    terminal.request.phase === 'interrupted' && terminal.request.error?.kind === 'storageFailure' &&
+      terminal.request.error?.code === 'terminal_persistence',
+    'A terminal RDB failure must publish a typed storage interruption; observed ' +
+      terminal.request.phase + '/' + (terminal.request.error?.kind ?? 'none') + '/' +
+      (terminal.request.error?.code ?? 'none') + '; recover=' + value.repository.recoverCount.toString() +
+      '; events=' + value.repository.events.join(',') + '.'
+  );
+  assertCondition(
+    terminal.messages[1].status === 'interrupted' &&
+      terminal.messages[1].text === 'answer retained after local save failure',
+    'A terminal RDB failure must keep the completed text visible instead of hiding it in memory.'
+  );
+  assertCondition(
+    value.repository.recoverCount === 1 && durable[1].status === 'interrupted' &&
+      durable[1].text === 'answer retained after local save failure',
+    'The flushed answer must be converted from a stale streaming row to a durable interrupted row.'
+  );
+  assertCondition(
+    await value.orchestrator.openSession(sessionId) &&
+      value.orchestrator.getSnapshot().messages[1].text === 'answer retained after local save failure',
+    'Reopening after terminal persistence recovery must retain the visible answer without a conversation switch workaround.'
+  );
 }
 
 export async function verifyF3RetryReusesIdsAndExcludesTargetHistory(): Promise<void> {
@@ -592,6 +769,25 @@ export async function verifyG3ListsRenamesDeletesAndReopensFullHistoryWhenIdle()
   assertCondition((await value.orchestrator.listSessions()).length === 1 && value.orchestrator.getSnapshot().messages.length === 0, 'Deleting the open session must clear the visible projection without affecting other history.');
 }
 
+export async function verifyG3ReopenedFailedHistoryDoesNotInventRetryability(): Promise<void> {
+  const value = fixture();
+  const session: ChatSession = { id: 'failed-history', title: '失败历史', modelKind: 'terra', createdAt: 1, updatedAt: 2 };
+  const failedAssistant: ChatMessage = {
+    id: 'assistant-failed-history', sessionId: session.id, role: 'assistant', text: '', status: 'failed',
+    createdAt: 2, updatedAt: 2
+  };
+  value.repository.sessions.set(session.id, session);
+  value.repository.messages.set(session.id, [
+    completedUser('user-failed-history', session.id, '历史失败问题', 1),
+    failedAssistant
+  ]);
+  assertCondition(await value.orchestrator.openSession(session.id), 'An idle failed session must still reopen for inspection.');
+  assertCondition(
+    !await value.orchestrator.restartAssistant(failedAssistant.id),
+    'A reopened failed row has no persisted typed error and must not be treated as retryable by default.'
+  );
+}
+
 export async function verifyI1OrdinaryResponsesKeepSearchAvailableButPersistNoActivity(): Promise<void> {
   const value = fixture();
   assertCondition(await value.orchestrator.send({ text: 'explain a stable concept' }), 'An ordinary request must start.');
@@ -666,9 +862,11 @@ export async function verifyH3SendsOnlyCurrentDraftImagesAndRetriesWithoutNewFil
   assertCondition(initial.currentImages.length === 1 && initial.history.length === 0 && initial.currentMessage.text === '',
     'Only the current user draft may become an in-memory input image; history remains text-only.');
   const user = value.orchestrator.getSnapshot().messages[0];
+  const sentState = value.orchestrator.getSnapshot();
   assertCondition(
-    (value.repository.attachments.get(user.id) ?? []).length === 1 && value.orchestrator.listDraftAttachments().length === 0,
-    'A successful send must transfer the existing normalized file into the user record and clear only the composer draft.'
+    (value.repository.attachments.get(user.id) ?? []).length === 1 && sentState.messageAttachments.length === 1 &&
+      sentState.messageAttachments[0].messageId === user.id && value.orchestrator.listDraftAttachments().length === 0,
+    'A successful send must transfer the normalized file into both persistence and the visible user-message projection.'
   );
   value.network.emit({ kind: 'failed', error: appError('networkUnavailable', 'Unable to reach the service.', true, 'network') });
   await settle();
@@ -680,6 +878,14 @@ export async function verifyH3SendsOnlyCurrentDraftImagesAndRetriesWithoutNewFil
     (value.repository.attachments.get(user.id) ?? []).length === 1 && value.imageEncoder!.calls.length === 2,
     'Retry must re-encode the one persisted normalized image without creating another local attachment file or record.'
   );
+  value.network.emit({ kind: 'failed', error: appError('networkUnavailable', 'Unable to reach the service.', true, 'network') });
+  await settle();
+  const sessionId = value.orchestrator.getSnapshot().session!.id;
+  await value.orchestrator.startNewSession();
+  assertCondition(await value.orchestrator.openSession(sessionId), 'The image session must reopen after its terminal failure.');
+  const reopened = value.orchestrator.getSnapshot();
+  assertCondition(reopened.messageAttachments.length === 1 && reopened.messageAttachments[0].messageId === user.id,
+    'Reopening a session must reload persisted image metadata for the original user message.');
 }
 
 export async function verifyH3RestoresDraftWhenTurnPersistenceFails(): Promise<void> {
@@ -690,6 +896,41 @@ export async function verifyH3RestoresDraftWhenTurnPersistenceFails(): Promise<v
   assertCondition(!await value.orchestrator.send({ text: 'keep draft' }), 'A failed local turn transaction must reject before streaming.');
   assertCondition(value.orchestrator.listDraftAttachments().length === 1 && value.network.requests.length === 0,
     'A rejected local transaction must restore the current normalized draft instead of losing or duplicating its files.');
+}
+
+export async function verifyPreNetworkFailuresPublishTypedSafeRecoveryState(): Promise<void> {
+  const storage = fixture(true);
+  await storage.orchestrator.addDraftCameraPhoto();
+  storage.repository.failCreate = true;
+  assertCondition(!await storage.orchestrator.send({ text: 'local storage failure' }), 'A failed local turn transaction must reject before networking.');
+  const storageState = storage.orchestrator.getSnapshot();
+  assertCondition(
+    storageState.request.phase === 'failed' && storageState.request.error?.kind === 'storageFailure' &&
+      storageState.request.error?.code === 'preflight_storage' && storageState.messages.length === 0 && storage.network.requests.length === 0 &&
+      storage.orchestrator.listDraftAttachments().length === 1,
+    'A storage preflight failure must retain the draft and publish a typed retryable error without creating rows or a request.'
+  );
+
+  const configuration = fixture();
+  configuration.settings.failLoad = true;
+  assertCondition(!await configuration.orchestrator.send({ text: 'configuration failure' }), 'An unavailable local configuration must reject before networking.');
+  const configurationState = configuration.orchestrator.getSnapshot();
+  assertCondition(
+    configurationState.request.phase === 'failed' && configurationState.request.error?.code === 'preflight_configuration' &&
+      configurationState.messages.length === 0 && configuration.network.requests.length === 0,
+    'A configuration preflight failure must be visible as a typed safe state before any turn is created.'
+  );
+
+  const media = fixture(true);
+  await media.orchestrator.addDraftCameraPhoto();
+  media.draft!.failFinalize = true;
+  assertCondition(!await media.orchestrator.send({ text: 'media failure' }), 'An invalid local media draft must reject before networking.');
+  const mediaState = media.orchestrator.getSnapshot();
+  assertCondition(
+    mediaState.request.phase === 'failed' && mediaState.request.error?.code === 'preflight_media' &&
+      mediaState.messages.length === 0 && media.network.requests.length === 0,
+    'A media preflight failure must be visible as a typed safe state before any turn is created.'
+  );
 }
 
 function copyProfile(profile: ModelProfile): ModelProfile {
@@ -777,6 +1018,8 @@ export const CHAT_ORCHESTRATOR_CONTRACT_CASES: Array<ChatOrchestratorContractCas
   { name: 'coalesces UI updates and checkpoints before completion', verify: verifyF3CompletesAfterCheckpointAndCoalescesUi },
   { name: 'stops and finalizes partial text as cancelled', verify: verifyF3StopCancelsAndFinalizesPartialText },
   { name: 'maps safe failures to manual retry state', verify: verifyF3MapsFailureToSafeManualRetryState },
+  { name: 'gates stale reload and the next send until terminal persistence', verify: verifyF3TerminalPersistenceBlocksStaleReloadAndNextSend },
+  { name: 'recovers terminal persistence failures without hiding the answer', verify: verifyF3TerminalPersistenceFailureRecoversDurableInterruptedAnswer },
   { name: 'retries with the same ids and excludes target history', verify: verifyF3RetryReusesIdsAndExcludesTargetHistory },
   { name: 'regenerates completed replies without branching rows', verify: verifyF3RegenerateReusesCompletedIds },
   { name: 'rejects double sends while one run is active', verify: verifyF3RejectsDoubleSendWhileOneRunOwnsProcess },
@@ -784,10 +1027,12 @@ export const CHAT_ORCHESTRATOR_CONTRACT_CASES: Array<ChatOrchestratorContractCas
   { name: 'clears active chat state without late resurrection', verify: verifyF3ClearInvalidatesRunBeforeRowsAndUi },
   { name: 'persists per-model effort and defers model changes to the next request', verify: verifyG1PersistsPerModelEffortAndDefersModelChangeToNextRequest },
   { name: 'lists renames deletes and reopens full session history while idle', verify: verifyG3ListsRenamesDeletesAndReopensFullHistoryWhenIdle },
+  { name: 'does not invent retryability when reopening failed history', verify: verifyG3ReopenedFailedHistoryDoesNotInventRetryability },
   { name: 'keeps ordinary responses free of invented search activity', verify: verifyI1OrdinaryResponsesKeepSearchAvailableButPersistNoActivity },
   { name: 'persists real search sources and concise tool activity', verify: verifyI2SearchEventsPersistSafeSourcesAndActivity },
   { name: 'retries explicit search incompatibility exactly once', verify: verifyI3RetriesOnlyExplicitSearchIncompatibilityOnce },
   { name: 'does not downgrade authentication rate or generic request failures', verify: verifyI3DoesNotMisclassifyAuthenticationRateOrGenericInvalidRequest },
   { name: 'sends only current draft images and retries without duplicating files', verify: verifyH3SendsOnlyCurrentDraftImagesAndRetriesWithoutNewFiles },
-  { name: 'restores image drafts when local turn persistence fails', verify: verifyH3RestoresDraftWhenTurnPersistenceFails }
+  { name: 'restores image drafts when local turn persistence fails', verify: verifyH3RestoresDraftWhenTurnPersistenceFails },
+  { name: 'publishes typed safe failures for local storage configuration and media preflight', verify: verifyPreNetworkFailuresPublishTypedSafeRecoveryState }
 ];

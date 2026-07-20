@@ -40,10 +40,12 @@ export struct SearchSources {
 - `applyViewState` is the only subscription path. It syncs `ChatMessageDataSource`, selection, request phase, typed message sources, and context-truncation notice from one `ChatViewState` snapshot.
 - The composer accepts non-empty trimmed text or a draft with `0..4` normalized images. Gallery/camera cancellation is silent; a fifth image and invalid image have fixed local feedback.
 - Draft thumbnails use sandbox-relative normalized paths only. The page never receives picker URI, image bytes, or Data URL. On accepted send it clears its display draft; on rejection/failure it reloads `runtime.listDraftAttachments()` so ownership restored by the orchestrator is visible again.
-- `LazyForEach` uses `ChatMessageDataSource` and `message.id` as its stable key. A streaming delta must update only the last row (`onDataChange`), append only a new row, or deliberately reload after an identity-changing operation.
+- Sent user rows render `attachmentsForMessage(viewState.messageAttachments, message.id)` from sandbox-relative thumbnail paths. A 1–4 image grid stays above the optional text bubble; an image-only message must not create an empty colored text bubble. Composer and sent-message thumbnails are separate projections even when they reference the same finalized files.
+- `LazyForEach` uses `ChatMessageDataSource`; `message.id` remains domain identity while the render key also carries the row presentation revision. A streaming delta must update only the last row (`onDataChange`), append only a new row, or deliberately reload after an identity-changing operation.
 - `MarkdownMessage` uses `markdownRenderPlan`: safe text only, incremental parse while streaming, terminal parse after completion. HTML, images, LaTex, audio/video, and other unsafe Markdown plugins remain disabled.
 - `SearchSources` renders `searchSourceDisplayItems`, not raw source records. Sources are projected by assistant `messageId`, so restored history displays only citations belonging to that reply.
 - Clipboard/browser calls go through `ChatPlatformAdapter`; every source and Markdown link is revalidated at the final open boundary.
+- Icon-only controls use bounded ArkUI `Row`/`Stack`/`Ellipse` geometry inside their 48vp buttons. Do not use Unicode glyphs or unbounded bare `Path` coordinates: device font fallback and API-24 path space can collapse icons or draw outside the control.
 
 ### 4. Validation & Error Matrix
 
@@ -55,6 +57,8 @@ export struct SearchSources {
 | picker cancelled | preserve draft and show no error toast |
 | fourth image already present | do not launch/accept another image; show limit message |
 | normalization or send-turn persistence fails | show safe error; restore/reload existing normalized draft when applicable |
+| send succeeds with images | clear the composer strip and keep the same images visible in the user message row |
+| reopen a persisted image session | resolve thumbnail file URIs again from `context.filesDir`; no blank placeholder |
 | malformed, `file:`, `data:`, or `javascript:` source | reject open and show fixed toast |
 | reader has scrolled away from bottom | increment unread affordance; do not force-scroll on delta |
 
@@ -62,6 +66,7 @@ export struct SearchSources {
 
 - Good: `messageRow` passes `sourcesForMessage(this.messageSources, message.id)` into `SearchSources` and delegates opening to `ChatPlatformAdapter`.
 - Good: `AttachmentStrip` gets display-only `AttachmentPreviewItem` values and reports an id through `onRemove`.
+- Good: header, image, send, stop, and chevron icons share rounded 2vp strokes and remain visually centered at the largest system font scale.
 - Base: suggestion cards update only `this.draft`; they never call `send` or a network API.
 - Bad: `ForEach(messages, ...)` without stable message identity for a streaming transcript, rendering raw Markdown HTML, or holding base64/picker URIs in `@State`.
 
@@ -70,6 +75,7 @@ export struct SearchSources {
 - Extend `ChatUiContractCases.ets` for fill-only suggestions, status/effort labels, Markdown safety/terminal parsing, 500-row last-item updates, scroll pin/unread policy, source filtering, and safe source opening.
 - Extend `ChatOrchestratorContractCases.ets` for one-active-run behavior, restart/stop, source persistence/reopen, four-image current-message encoding, and persistence-failure draft restoration.
 - Perform an emulator UI smoke for launch, drawer, send/stop, settings route, and `uitest dumpLayout`. A physical-device pass additionally covers picker/camera, dark mode, largest font, reduced motion, and screen-reader order.
+- The physical-device picker pass captures three states: selected draft preview (`1 / 4`), sent user-row thumbnail plus in-place assistant reply, and the same thumbnail after leaving and reopening the session.
 
 ### 7. Wrong vs Correct
 

@@ -1,5 +1,9 @@
 # 糖包实施计划
 
+> 2026-07-20 handoff: 当前仍有真机纯文本请求卡在响应头前、真实 ArkUI 即时重绘未被
+> UI 自动化覆盖、相册图片未完成全类型真机验收等阻塞项。继续开发前先读
+> `research/handoff-known-issues-2026-07-20.md`；任务保持 `in_progress`，不得发布或归档。
+
 ## 1. Execution Rules
 
 - 当前任务在用户审阅并执行 `task.py start` 前保持 `planning`，不得提前写应用代码。
@@ -259,7 +263,7 @@ Validation:
 - [ ] decode/orientation validation
 - [ ] longest edge ≤ 2048 px
 - [ ] JPEG quality around 82; transparent images preserve PNG
-- [ ] target output ≤ 2 MB per image
+- [ ] target output ≤ 512 KiB per image
 - [ ] save normalized attachment and thumbnail metadata
 
 ### H3. Request integration

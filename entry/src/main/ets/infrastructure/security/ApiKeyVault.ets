@@ -8,8 +8,9 @@ import {
 } from './AssetVaultPolicy';
 
 /**
- * Native Asset Store adapter. It deliberately omits Tag.IS_PERSISTENT, so the
- * application never asks for persistent-after-uninstall permission.
+ * Native Asset Store adapter. Credentials remain in the secure store across
+ * routine app/process restarts. The app deliberately avoids persistent-after-
+ * uninstall mode because local debug profiles cannot grant that permission.
  */
 export class HarmonyAssetStoreGateway implements AssetStoreGateway {
   private readonly encoder: util.TextEncoder = new util.TextEncoder();

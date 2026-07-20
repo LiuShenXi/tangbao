@@ -13,7 +13,7 @@ scripts/build.ps1 -Task domainTests
 scripts/build.ps1 -Task all
 ```
 
-`domainTests` runs Node contract cases and compiles `entry@ohosTest`. The Hypium runner in `entry/src/ohosTest/ets/test/List.test.ets` includes chat UI/orchestrator cases plus platform security and persistence smoke suites.
+`domainTests` runs Node contract cases and compiles the `entry_test` feature module under `entry@ohosTest`. The Hypium runner includes chat UI/orchestrator cases plus platform security, persistence, picker staging, and native no-EXIF ImageKit smoke suites.
 
 ### 3. Contracts
 
@@ -67,4 +67,4 @@ remain a physical-device smoke requirement."
 - [ ] Markdown is safe-text-only; stream parsing is incremental and terminal parsing is final.
 - [ ] `LazyForEach` has a stable id and stream updates do not reload the full transcript.
 - [ ] 48vp primary targets, system font scale, dark palette, reduced motion, and labels are preserved.
-- [ ] Sensitive drafts are local, cleared on lifecycle exit/background, and never included in test output.
+- [ ] Sensitive drafts are local, survive only a temporary background/resume, clear on page/process exit, and never appear in persistence, commands, logs, screenshots, or test output.

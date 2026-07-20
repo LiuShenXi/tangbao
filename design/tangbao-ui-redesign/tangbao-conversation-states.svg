@@ -1,0 +1,309 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1440" viewBox="0 0 1920 1440" role="img" aria-labelledby="title desc">
+  <title id="title">糖包移动端真实对话状态评审板</title>
+  <desc id="desc">展示正常回答、生成中和连接中断可重试三种移动端对话状态，品牌模型固定为 Terra。</desc>
+  <defs>
+    <linearGradient id="boardGlow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F7F8FF"/>
+      <stop offset="0.52" stop-color="#F2F4FC"/>
+      <stop offset="1" stop-color="#F8F7FD"/>
+    </linearGradient>
+    <linearGradient id="violet" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5C57D9"/>
+      <stop offset="1" stop-color="#7067DE"/>
+    </linearGradient>
+    <linearGradient id="shimmer" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#E4E1FF" stop-opacity=".35"/>
+      <stop offset=".42" stop-color="#8179E7" stop-opacity=".88"/>
+      <stop offset=".58" stop-color="#C9C4FF" stop-opacity=".95"/>
+      <stop offset="1" stop-color="#E4E1FF" stop-opacity=".2"/>
+    </linearGradient>
+    <filter id="softShadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="10" stdDeviation="16" flood-color="#37385E" flood-opacity=".08"/>
+    </filter>
+    <filter id="tinyShadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#55527D" flood-opacity=".13"/>
+    </filter>
+    <style>
+      .ui { font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Arial, sans-serif; }
+      .eyebrow { font-size: 16px; font-weight: 600; letter-spacing: 2.2px; fill: #7B7897; }
+      .boardTitle { font-size: 34px; font-weight: 650; letter-spacing: -.7px; fill: #292746; }
+      .boardSub { font-size: 17px; font-weight: 400; fill: #797690; }
+      .stateNo { font-size: 14px; font-weight: 700; letter-spacing: 1.5px; fill: #817D99; }
+      .stateTitle { font-size: 20px; font-weight: 650; fill: #353251; }
+      .stateSub { font-size: 14px; font-weight: 400; fill: #85829A; }
+      .navTitle { font-size: 17px; font-weight: 650; fill: #302E49; }
+      .navMeta { font-size: 12px; font-weight: 560; fill: #6A6488; }
+      .date { font-size: 12px; font-weight: 500; fill: #9A97A9; }
+      .conversationTitle { font-size: 18px; font-weight: 650; fill: #33304C; }
+      .assistantName { font-size: 13px; font-weight: 620; fill: #514D70; }
+      .assistantMeta { font-size: 11px; font-weight: 500; fill: #9995A8; }
+      .body { font-size: 16px; font-weight: 430; fill: #3F3C56; }
+      .bodyMuted { font-size: 14px; font-weight: 430; fill: #68647A; }
+      .bodyStrong { font-size: 15px; font-weight: 630; fill: #3C3859; }
+      .userText { font-size: 15px; font-weight: 500; fill: white; }
+      .action { font-size: 12px; font-weight: 520; fill: #817D94; }
+      .composerTabOn { font-size: 12px; font-weight: 650; fill: #534DC0; }
+      .composerText { font-size: 14px; font-weight: 430; fill: #79758D; }
+      .composerTyped { font-size: 14px; font-weight: 470; fill: #4D4963; }
+      .status { font-size: 14px; font-weight: 540; fill: #5C5772; }
+      .errorText { font-size: 13px; font-weight: 560; fill: #934B61; }
+      .errorAction { font-size: 12px; font-weight: 640; fill: #A14A61; }
+      .menuLabel { font-size: 13px; font-weight: 650; fill: #4B4763; }
+      .menuSub { font-size: 12px; font-weight: 440; fill: #8A869C; }
+      .menuItem { font-size: 13px; font-weight: 560; fill: #57526D; }
+      .menuHint { font-size: 11px; font-weight: 430; fill: #9792A7; }
+    </style>
+    <!-- simple outline symbols, intentionally quiet -->
+    <g id="brandMark">
+      <rect width="24" height="24" rx="8" fill="#5D58D6"/>
+      <path d="M7 9.1C7 7.94 7.94 7 9.1 7h5.8C16.06 7 17 7.94 17 9.1v5.8c0 1.16-.94 2.1-2.1 2.1H9.1A2.1 2.1 0 0 1 7 14.9V9.1Z" fill="none" stroke="#fff" stroke-width="1.45"/>
+      <path d="M9.7 10.3h4.6M9.7 13.7h3.1" stroke="#fff" stroke-width="1.35" stroke-linecap="round"/>
+    </g>
+    <g id="chevron"><path d="M0 0 3.4 3.4 6.8 0" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+    <g id="copy"><rect x="4" y="2" width="9" height="10" rx="1.7" fill="none" stroke="currentColor" stroke-width="1.45"/><path d="M2 5v7.4c0 .88.72 1.6 1.6 1.6H10" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></g>
+    <g id="refresh"><path d="M13.4 6.9A5.25 5.25 0 1 0 14.2 11" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/><path d="M13.3 2.8v4.1H9.2" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></g>
+    <g id="info"><circle cx="8" cy="8" r="5.7" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 7.2v3.5M8 5.05v.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></g>
+    <g id="clip"><path d="m9.4 4.1-4.9 4.9a2.72 2.72 0 1 0 3.85 3.85l5.3-5.3a4.08 4.08 0 0 0-5.77-5.77L2.5 7.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+    <g id="send"><path d="m2.1 2.7 12.2 5.1-12.2 5.1 2.2-4.05 5.3-1.05-5.3-1.05L2.1 2.7Z" fill="currentColor"/></g>
+    <g id="hamburger"><path d="M1 3h14M1 8h14M1 13h14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></g>
+    <g id="plus"><path d="M8 2v12M2 8h12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></g>
+    <g id="check"><path d="m2 6 3 3 6-7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></g>
+    <g id="appNav">
+      <g color="#77728E"><use href="#hamburger"/></g>
+      <rect x="136" y="-7" width="147" height="28" rx="9" fill="#F2F1FB"/>
+      <text x="150" y="11" class="navMeta" fill="#544EC0">Terra · 日常</text>
+      <g transform="translate(256 6)" color="#716C8C"><use href="#chevron" transform="scale(.82)"/></g>
+      <g transform="translate(395 0)" color="#5B56D0"><use href="#plus"/></g>
+    </g>
+    <g id="thinkingTrigger">
+      <rect width="83" height="27" rx="9" fill="#FFF" filter="url(#tinyShadow)"/>
+      <text x="14" y="18" class="composerTabOn">标准</text>
+      <g transform="translate(59 11)" color="#756F95"><use href="#chevron" transform="scale(.72)"/></g>
+    </g>
+  </defs>
+
+  <rect width="1920" height="1440" fill="url(#boardGlow)"/>
+  <path d="M0 210C310 138 526 287 814 234c343-63 476-197 1106-70v1276H0V210Z" fill="#FAFAFE" opacity=".57"/>
+  <path d="M1372 0c-41 74-36 139 16 194 53 56 155 41 244 96 92 57 112 129 288 120V0h-548Z" fill="#EEEFFF" opacity=".68"/>
+  <circle cx="1754" cy="136" r="74" fill="#E8E8FF" opacity=".55"/>
+  <circle cx="1754" cy="136" r="47" fill="none" stroke="#D9D9F6" stroke-width="1" opacity=".7"/>
+
+  <g class="ui">
+    <text x="106" y="92" class="eyebrow">TANGBAO · MOBILE CONVERSATION</text>
+    <text x="106" y="144" class="boardTitle">糖包真实对话态</text>
+    <text x="106" y="178" class="boardSub">Terra 专属 · 以内容为主角的连续对话体验</text>
+    <line x1="106" y1="218" x2="1814" y2="218" stroke="#E0E2EF" stroke-width="1"/>
+    <g transform="translate(1640 112)">
+      <rect width="173" height="42" rx="13" fill="#F0F0FB"/>
+      <circle cx="22" cy="21" r="5" fill="#6B65D9"/>
+      <text x="37" y="26" class="navMeta" fill="#615B8C">状态评审 · v1.0</text>
+    </g>
+
+    <!-- state labels -->
+    <g transform="translate(120 270)">
+      <text class="stateNo">STATE 01</text>
+      <text x="0" y="32" class="stateTitle">正常回答</text>
+      <text x="0" y="57" class="stateSub">内容自然落在页面上</text>
+    </g>
+    <g transform="translate(710 270)">
+      <text class="stateNo">STATE 02</text>
+      <text x="0" y="32" class="stateTitle">生成中</text>
+      <text x="0" y="57" class="stateSub">不打断输入节奏</text>
+    </g>
+    <g transform="translate(1300 270)">
+      <text class="stateNo">STATE 03</text>
+      <text x="0" y="32" class="stateTitle">连接中断</text>
+      <text x="0" y="57" class="stateSub">内容保留，可继续处理</text>
+    </g>
+
+    <!-- 01 normal phone -->
+    <g transform="translate(105 355)">
+      <rect width="500" height="815" rx="32" fill="#FDFDFF" stroke="#E3E4ED" stroke-width="1.2" filter="url(#softShadow)"/>
+      <rect x="18" y="18" width="464" height="778" rx="23" fill="#FCFCFE" stroke="#F0F0F5" stroke-width="1"/>
+      <!-- navigation -->
+      <g transform="translate(44 47)">
+        <use href="#appNav"/>
+      </g>
+      <line x1="40" y1="91" x2="460" y2="91" stroke="#ECECF2"/>
+      <text x="42" y="123" class="conversationTitle">梳理本周重点</text>
+      <text x="42" y="149" class="date">今天 14:26</text>
+
+      <!-- compact user bubble -->
+      <g transform="translate(189 180)">
+        <rect width="269" height="66" rx="18" fill="url(#violet)"/>
+        <text x="19" y="27" class="userText">帮我整理明天产品评审</text>
+        <text x="19" y="49" class="userText">要准备什么？</text>
+      </g>
+
+      <!-- assistant content, intentionally no container -->
+      <g transform="translate(42 281)">
+        <use href="#brandMark" transform="scale(.72)"/>
+        <text x="29" y="12" class="assistantName">糖包</text>
+        <text x="66" y="12" class="assistantMeta">Terra</text>
+        <text x="0" y="50" class="body">可以，建议用这 3 组信息把讨论聚焦起来：</text>
+        <rect x="0" y="70" width="3" height="46" rx="1.5" fill="#7771DC"/>
+        <text x="14" y="87" class="bodyStrong">01 目标与取舍</text>
+        <text x="14" y="109" class="bodyMuted">这次希望验证什么，哪些先不做</text>
+        <rect x="0" y="132" width="3" height="46" rx="1.5" fill="#B7B3E9"/>
+        <text x="14" y="149" class="bodyStrong">02 关键路径</text>
+        <text x="14" y="171" class="bodyMuted">主流程、异常分支和交付边界</text>
+        <rect x="0" y="194" width="3" height="46" rx="1.5" fill="#D1CFEF"/>
+        <text x="14" y="211" class="bodyStrong">03 需要决策</text>
+        <text x="14" y="233" class="bodyMuted">请提前列出需要当场拍板的 2–3 件事</text>
+        <g transform="translate(0 267)" color="#858199">
+          <use href="#copy" transform="scale(.82)"/>
+          <text x="19" y="11" class="action">复制</text>
+          <use href="#refresh" transform="translate(67 0) scale(.82)"/>
+          <text x="86" y="11" class="action">重新生成</text>
+          <use href="#info" transform="translate(164 0) scale(.82)"/>
+          <text x="183" y="11" class="action">详情</text>
+        </g>
+      </g>
+
+      <!-- composer -->
+      <g transform="translate(40 635)">
+        <rect width="420" height="137" rx="20" fill="#F3F3FA" stroke="#E8E8F0"/>
+        <g transform="translate(14 13)">
+          <use href="#thinkingTrigger"/>
+        </g>
+        <line x1="14" y1="51" x2="406" y2="51" stroke="#E4E4ED"/>
+        <g transform="translate(16 68)">
+          <g color="#77728E"><use href="#clip" transform="scale(.92)"/></g>
+          <text x="29" y="14" class="composerText">输入你的问题…</text>
+          <rect x="350" y="-8" width="40" height="40" rx="13" fill="#5E59D6"/>
+          <g transform="translate(363 3)" color="#fff"><use href="#send"/></g>
+        </g>
+      </g>
+    </g>
+
+    <!-- 02 generating phone -->
+    <g transform="translate(695 355)">
+      <rect width="500" height="815" rx="32" fill="#FDFDFF" stroke="#E3E4ED" stroke-width="1.2" filter="url(#softShadow)"/>
+      <rect x="18" y="18" width="464" height="778" rx="23" fill="#FCFCFE" stroke="#F0F0F5" stroke-width="1"/>
+      <g transform="translate(44 47)">
+        <use href="#appNav"/>
+      </g>
+      <line x1="40" y1="91" x2="460" y2="91" stroke="#ECECF2"/>
+      <text x="42" y="123" class="conversationTitle">分析上周销售趋势</text>
+      <text x="42" y="149" class="date">今天 14:28</text>
+
+      <g transform="translate(185 180)">
+        <rect width="273" height="66" rx="18" fill="url(#violet)"/>
+        <text x="19" y="27" class="userText">继续分析收入变化，</text>
+        <text x="19" y="49" class="userText">重点看异常波动</text>
+      </g>
+
+      <g transform="translate(42 281)">
+        <use href="#brandMark" transform="scale(.72)"/>
+        <text x="29" y="12" class="assistantName">糖包</text>
+        <text x="66" y="12" class="assistantMeta">Terra</text>
+        <text x="0" y="50" class="body">我先比对周内趋势、渠道结构和活动节点。</text>
+        <!-- quiet thinking status, only one compact row -->
+        <g transform="translate(0 82)">
+          <circle cx="5" cy="9" r="3.5" fill="#7771DE"/>
+          <circle cx="17" cy="9" r="3.5" fill="#9E99E9"/>
+          <circle cx="29" cy="9" r="3.5" fill="#CECBF3"/>
+          <text x="44" y="14" class="status">正在思考…</text>
+        </g>
+        <rect x="0" y="119" width="170" height="4" rx="2" fill="url(#shimmer)"/>
+        <text x="0" y="154" class="bodyMuted">正在组织更有用的结论</text>
+      </g>
+
+      <!-- same composer shell and height, only control switches -->
+      <g transform="translate(40 635)">
+        <rect width="420" height="137" rx="20" fill="#F3F3FA" stroke="#E8E8F0"/>
+        <g transform="translate(14 13)">
+          <use href="#thinkingTrigger"/>
+        </g>
+        <line x1="14" y1="51" x2="406" y2="51" stroke="#E4E4ED"/>
+        <g transform="translate(16 68)">
+          <g color="#77728E"><use href="#clip" transform="scale(.92)"/></g>
+          <text x="29" y="14" class="composerTyped">继续分析收入趋势</text>
+          <rect x="350" y="-8" width="40" height="40" rx="13" fill="#5E59D6"/>
+          <rect x="364" y="6" width="12" height="12" rx="2.5" fill="#fff"/>
+        </g>
+      </g>
+    </g>
+
+    <!-- 03 failure phone -->
+    <g transform="translate(1285 355)">
+      <rect width="500" height="815" rx="32" fill="#FDFDFF" stroke="#E3E4ED" stroke-width="1.2" filter="url(#softShadow)"/>
+      <rect x="18" y="18" width="464" height="778" rx="23" fill="#FCFCFE" stroke="#F0F0F5" stroke-width="1"/>
+      <g transform="translate(44 47)">
+        <use href="#appNav"/>
+      </g>
+      <line x1="40" y1="91" x2="460" y2="91" stroke="#ECECF2"/>
+      <text x="42" y="123" class="conversationTitle">制定下周内容计划</text>
+      <text x="42" y="149" class="date">今天 14:31</text>
+
+      <g transform="translate(189 180)">
+        <rect width="269" height="66" rx="18" fill="url(#violet)"/>
+        <text x="19" y="27" class="userText">根据现有素材，列一份</text>
+        <text x="19" y="49" class="userText">下周内容发布节奏</text>
+      </g>
+
+      <g transform="translate(42 281)">
+        <use href="#brandMark" transform="scale(.72)"/>
+        <text x="29" y="12" class="assistantName">糖包</text>
+        <text x="66" y="12" class="assistantMeta">Terra</text>
+        <text x="0" y="50" class="body">我已开始整理素材主题和发布时间建议。</text>
+        <!-- small berry notification, not an alert card -->
+        <g transform="translate(0 78)">
+          <rect width="376" height="44" rx="12" fill="#FFF1F4"/>
+          <circle cx="17" cy="22" r="4" fill="#C35D78"/>
+          <text x="31" y="26" class="errorText">连接中断，已保留当前内容</text>
+        </g>
+        <g transform="translate(0 143)">
+          <rect width="78" height="40" rx="11" fill="#FFF0F3" stroke="#F1C5D0"/>
+          <g transform="translate(14 12)" color="#B9516B"><use href="#refresh" transform="scale(.78)"/></g>
+          <text x="32" y="24" class="errorAction">重试</text>
+          <rect x="91" width="100" height="40" rx="11" fill="#FCFCFE" stroke="#E6E4EA"/>
+          <text x="105" y="24" class="action" fill="#726D81">查看详情</text>
+          <g transform="translate(170 16)" color="#847E91"><use href="#chevron" transform="scale(.66)"/></g>
+        </g>
+      </g>
+
+      <g transform="translate(40 635)">
+        <rect width="420" height="137" rx="20" fill="#F3F3FA" stroke="#E8E8F0"/>
+        <g transform="translate(14 13)">
+          <use href="#thinkingTrigger"/>
+        </g>
+        <line x1="14" y1="51" x2="406" y2="51" stroke="#E4E4ED"/>
+        <g transform="translate(16 68)">
+          <g color="#77728E"><use href="#clip" transform="scale(.92)"/></g>
+          <text x="29" y="14" class="composerTyped">补充一下转化率的建议</text>
+          <rect x="350" y="-8" width="40" height="40" rx="13" fill="#5E59D6"/>
+          <g transform="translate(363 3)" color="#fff"><use href="#send"/></g>
+        </g>
+      </g>
+    </g>
+
+    <!-- Expanded-state reference: the trigger opens this lightweight menu and choice closes it. -->
+    <g transform="translate(725 1204)">
+      <text x="0" y="0" class="menuLabel">思考强度 · 下拉展开态</text>
+      <text x="0" y="21" class="menuSub">点击触发器打开，选择后收起</text>
+      <g transform="translate(0 40)">
+        <use href="#thinkingTrigger"/>
+      </g>
+      <path d="M98 54h23" stroke="#B5B1C7" stroke-width="1.25" stroke-linecap="round"/>
+      <path d="m118 50 5 4-5 4" fill="none" stroke="#B5B1C7" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+      <g transform="translate(136 30)">
+        <rect width="328" height="146" rx="15" fill="#FFF" stroke="#E4E3EC" filter="url(#tinyShadow)"/>
+        <rect x="8" y="8" width="312" height="35" rx="9" fill="#F0EFFF"/>
+        <g transform="translate(20 18)" color="#5C57D5"><use href="#check" transform="scale(.72)"/></g>
+        <text x="42" y="30" class="menuItem" fill="#4E48C4">标准（推荐）</text>
+        <text x="20" y="69" class="menuItem">深入</text>
+        <line x1="16" y1="83" x2="312" y2="83" stroke="#EEEDEF"/>
+        <text x="20" y="108" class="menuItem">最高</text>
+        <text x="20" y="129" class="menuHint">更慢 / 消耗更多</text>
+      </g>
+    </g>
+
+    <!-- board footer -->
+    <g transform="translate(106 1386)">
+      <circle cx="5" cy="-5" r="4" fill="#5F5AD5"/>
+      <text x="18" y="0" class="boardSub" font-size="14">对话信息密度与操作反馈在三态间保持连续，输入面板不发生结构跳变</text>
+    </g>
+    <text x="1813" y="1386" text-anchor="end" class="eyebrow" font-size="12" letter-spacing="1.4">TANGBAO / TERRA</text>
+  </g>
+</svg>

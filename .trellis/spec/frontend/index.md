@@ -20,7 +20,7 @@ Tangbao is a single-module HarmonyOS phone application written in ArkTS and ArkU
 - `ChatOrchestrator` owns one active request, serializes commands/events, publishes `ChatViewState`, and coalesces streaming UI updates at `CHAT_UI_UPDATE_DELAY_MS` (50 ms).
 - A current composer draft contains only normalized image metadata. It is limited to four images, moves to the user turn once, and is restored if local turn creation fails.
 - Markdown, citations, clipboard, and external URLs use safe presentation adapters. Only normalized `http` and `https` links may reach `startAbility`.
-- Onboarding and Settings keep replacement keys in page-local `@State`, clear them on disappearance/background, and expose only configured/not-configured state after persistence.
+- Onboarding and Settings keep replacement keys in page-local `@State`, preserve them across a temporary app background transition, clear them on page disappearance/process destruction, and expose only configured/not-configured state after persistence.
 
 ## Pre-Development Checklist
 

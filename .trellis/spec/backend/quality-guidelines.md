@@ -22,7 +22,7 @@
 .\scripts\Invoke-ReleaseSecurityScan.ps1
 ```
 
-`build.ps1 -Task domainTests` runs `scripts/run-domain-contract-tests.mjs` and compiles `entry@ohosTest` with Hvigor. `-Task all` installs OHPM dependencies, performs a clean, and assembles the app. Both require a valid `DEVECOSTUDIO_HOME` (or `-DevEcoStudioHome`) containing the expected Java, Node, OHPM, Hvigor, HDC, and SDK files.
+`build.ps1 -Task domainTests` runs `scripts/run-domain-contract-tests.mjs` and compiles `entry@ohosTest` with Hvigor. `entry_test` is a `feature` test module, matching DevEco 6.1's template; a second `entry` module compiles but cannot install beside the app. `-Task all` installs dependencies, cleans, and assembles the app.
 
 ## 3. Contracts
 
@@ -62,7 +62,7 @@ Use this mapping when adding/changing a contract:
 | Responses/SSE/search | `StreamingContractCases.ets`: exact DTO, arbitrary chunk boundaries, terminal event, error sanitization; `ChatOrchestratorContractCases.ets`: once-only fallback/checkpoint ordering. |
 | RDB | `PersistenceContractCases.ets`: v0–v3 migration, rollback, rows/paths, transaction ordering, cleanup retry, stale checkpoint prevention; `PlatformPersistenceSmoke.test.ets` for native path. |
 | Secrets/settings | `InfrastructureContractCases.ets`: aliases/race/sanitization/allowlist/flush; `PlatformSecuritySmoke.test.ets` for native path. |
-| Media | `MediaContractCases.ets`: EXIF/bounds/cap/cleanup/draft ownership/Data URL preconditions. |
+| Media | `MediaContractCases.ets`: EXIF/bounds/cap/cleanup/draft ownership/Data URL preconditions; `PlatformMediaSmoke.test.ets`: native no-EXIF ImageKit decode. |
 | Error/log/security | nearest fixture suite must assert raw text is absent; release scan must exit successfully and print no matches. |
 
 Run the smallest relevant suite during development, then `.\scripts\build.ps1 -Task domainTests`. Run `.\scripts\build.ps1 -Task all` for changed production ArkTS, Kit integration, dependencies, or build scripts. Run the release scan for every release candidate.

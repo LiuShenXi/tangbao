@@ -1,0 +1,252 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1400" viewBox="0 0 1800 1400">
+  <defs>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="18" stdDeviation="26" flood-color="#23263A" flood-opacity="0.13"/>
+    </filter>
+    <filter id="softShadow" x="-20%" y="-30%" width="140%" height="170%">
+      <feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="#272A42" flood-opacity="0.10"/>
+    </filter>
+    <clipPath id="leftScreen"><rect x="135" y="112" width="650" height="1200" rx="48"/></clipPath>
+    <clipPath id="rightScreen"><rect x="1015" y="112" width="650" height="1200" rx="48"/></clipPath>
+    <style>
+      .cn { font-family: "PingFang SC", "HarmonyOS Sans SC", "Noto Sans CJK SC", sans-serif; }
+      .ink { fill: #171821; }
+      .muted { fill: #737684; }
+      .indigo { fill: #6254E8; }
+      .hair { stroke: #E8E9F0; stroke-width: 2; }
+      .icon { fill: none; stroke: #242631; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+      .icon-muted { fill: none; stroke: #777A89; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+      .icon-indigo { fill: none; stroke: #6254E8; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+  </defs>
+
+  <rect width="1800" height="1400" fill="#F0F1F6"/>
+  <text x="135" y="73" class="cn ink" font-size="28" font-weight="650">聊天首页</text>
+  <text x="1015" y="73" class="cn ink" font-size="28" font-weight="650">会话抽屉</text>
+  <text x="1648" y="72" text-anchor="end" class="cn muted" font-size="17">糖包 · 移动端界面</text>
+
+  <!-- LEFT: CHAT HOME -->
+  <rect x="135" y="112" width="650" height="1200" rx="48" fill="#F9F9FC" filter="url(#shadow)"/>
+  <g clip-path="url(#leftScreen)">
+    <rect x="135" y="112" width="650" height="1200" fill="#F9F9FC"/>
+
+    <!-- status bar -->
+    <text x="177" y="154" class="cn ink" font-size="19" font-weight="650">12:53</text>
+    <g transform="translate(678 137)">
+      <rect x="0" y="4" width="4" height="10" rx="2" fill="#171821"/>
+      <rect x="8" y="1" width="4" height="13" rx="2" fill="#171821"/>
+      <rect x="16" y="-2" width="4" height="16" rx="2" fill="#171821"/>
+      <rect x="28" y="-3" width="34" height="18" rx="5" fill="none" stroke="#171821" stroke-width="2"/>
+      <rect x="62" y="2" width="3" height="8" rx="1.5" fill="#171821"/>
+      <rect x="32" y="1" width="25" height="10" rx="3" fill="#171821"/>
+    </g>
+
+    <!-- app bar -->
+    <rect x="159" y="177" width="52" height="52" rx="17" fill="#FFFFFF" stroke="#E8E9F0" stroke-width="2"/>
+    <path d="M176 193h18M176 202h18M176 211h13" class="icon"/>
+
+    <rect x="308" y="177" width="304" height="52" rx="18" fill="#FFFFFF" stroke="#E8E9F0" stroke-width="2"/>
+    <g transform="translate(331 190)">
+      <path d="M2 6l7 4-7 4V6z" fill="#DCD9FF"/>
+      <rect x="8" y="5" width="14" height="10" rx="4" fill="#6254E8"/>
+      <path d="M28 6l-7 4 7 4V6z" fill="#DCD9FF"/>
+      <path d="M12 5l2 10M18 5l-2 10" fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round"/>
+    </g>
+    <text x="454" y="211" text-anchor="middle" class="cn ink" font-size="19" font-weight="600">Terra · 日常</text>
+    <path d="M584 198l6 6 6-6" class="icon-muted" stroke-width="2.5"/>
+
+    <rect x="709" y="177" width="52" height="52" rx="17" fill="#6254E8"/>
+    <path d="M725 203h20M735 193v20" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+
+    <!-- hero -->
+    <g transform="translate(183 292)">
+      <circle cx="31" cy="31" r="26" fill="#EFEDFF"/>
+      <path d="M5 22l13 9-13 9V22z" fill="#DCD9FF"/>
+      <rect x="16" y="19" width="30" height="26" rx="9" fill="#6254E8"/>
+      <path d="M57 22l-13 9 13 9V22z" fill="#DCD9FF"/>
+      <path d="M26 20l4 24M36 20l-4 24" fill="none" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round"/>
+    </g>
+    <text x="183" y="389" class="cn ink" font-size="42" font-weight="680">糖包，今天想聊什么？</text>
+    <text x="183" y="433" class="cn muted" font-size="20">可以问问题、分析图片，或者一起理清一个想法。</text>
+
+    <!-- suggestions -->
+    <g filter="url(#softShadow)">
+      <rect x="183" y="485" width="273" height="142" rx="24" fill="#FFFFFF" stroke="#E8E9F0" stroke-width="2"/>
+      <rect x="474" y="485" width="273" height="142" rx="24" fill="#FFFFFF" stroke="#E8E9F0" stroke-width="2"/>
+      <rect x="183" y="645" width="273" height="142" rx="24" fill="#FFFFFF" stroke="#E8E9F0" stroke-width="2"/>
+      <rect x="474" y="645" width="273" height="142" rx="24" fill="#FFFFFF" stroke="#E8E9F0" stroke-width="2"/>
+    </g>
+    <g transform="translate(207 509)">
+      <rect width="38" height="38" rx="12" fill="#EFEDFF"/>
+      <rect x="10" y="11" width="18" height="16" rx="3" class="icon-indigo" stroke-width="2.2"/>
+      <circle cx="15" cy="16" r="2" fill="#6254E8"/>
+      <path d="M11 25l6-6 4 4 3-3 4 5" class="icon-indigo" stroke-width="2.2"/>
+    </g>
+    <text x="207" y="574" class="cn ink" font-size="21" font-weight="620">分析一张图片</text>
+    <text x="207" y="605" class="cn muted" font-size="16">识别内容，提取重点</text>
+
+    <g transform="translate(498 509)">
+      <rect width="38" height="38" rx="12" fill="#EEF8F5"/>
+      <circle cx="18" cy="18" r="8" fill="none" stroke="#25866C" stroke-width="2.2"/>
+      <path d="M24 24l6 6M18 13v5l4 2" fill="none" stroke="#25866C" stroke-width="2.2" stroke-linecap="round"/>
+    </g>
+    <text x="498" y="574" class="cn ink" font-size="21" font-weight="620">查询近期信息</text>
+    <text x="498" y="605" class="cn muted" font-size="16">搜索动态，快速核实</text>
+
+    <g transform="translate(207 669)">
+      <rect width="38" height="38" rx="12" fill="#FFF4E9"/>
+      <path d="M12 27l3-9 10-10 6 6-10 10-9 3zM23 10l6 6" fill="none" stroke="#C56C22" stroke-width="2.2" stroke-linejoin="round"/>
+    </g>
+    <text x="207" y="734" class="cn ink" font-size="21" font-weight="620">帮我写点东西</text>
+    <text x="207" y="765" class="cn muted" font-size="16">从初稿到修改润色</text>
+
+    <g transform="translate(498 669)">
+      <rect width="38" height="38" rx="12" fill="#F3F1FB"/>
+      <path d="M10 13h18M10 25h18M14 9l-4 4 4 4M24 21l4 4-4 4" class="icon-indigo" stroke-width="2.2"/>
+    </g>
+    <text x="498" y="734" class="cn ink" font-size="21" font-weight="620">比较两个选择</text>
+    <text x="498" y="765" class="cn muted" font-size="16">梳理差异，辅助判断</text>
+
+    <!-- subtle tip -->
+    <rect x="183" y="825" width="564" height="56" rx="18" fill="#F2F3F8"/>
+    <circle cx="210" cy="853" r="11" fill="#D9DCE7"/>
+    <path d="M210 846v8M210 860v1" fill="none" stroke="#666A7A" stroke-width="2.4" stroke-linecap="round"/>
+    <text x="232" y="860" class="cn muted" font-size="17">也可以直接输入，糖包会跟着你的思路继续。</text>
+
+    <!-- composer area -->
+    <rect x="159" y="923" width="602" height="300" rx="34" fill="#FFFFFF" stroke="#E1E3EC" stroke-width="2" filter="url(#softShadow)"/>
+
+    <!-- inline error -->
+    <rect x="183" y="947" width="554" height="54" rx="16" fill="#FFF1F3"/>
+    <circle cx="208" cy="974" r="10" fill="none" stroke="#C84561" stroke-width="2.3"/>
+    <path d="M208 968v7M208 980v1" fill="none" stroke="#C84561" stroke-width="2.2" stroke-linecap="round"/>
+    <text x="228" y="980" class="cn" fill="#A83B54" font-size="16">图片暂时无法使用，请换一张后重试。</text>
+    <path d="M708 966l12 12M720 966l-12 12" fill="none" stroke="#A83B54" stroke-width="2" stroke-linecap="round"/>
+
+    <!-- attachment and mode row -->
+    <rect x="183" y="1023" width="68" height="68" rx="17" fill="#2C2E38"/>
+    <path d="M201 1054c0-14 8-22 16-22s16 8 16 22M200 1054v13M234 1054v13" fill="none" stroke="#F1F2F6" stroke-width="4" stroke-linecap="round"/>
+    <rect x="228" y="1016" width="28" height="28" rx="14" fill="#FFFFFF" stroke="#E8E9F0" stroke-width="2"/>
+    <path d="M237 1025l10 10M247 1025l-10 10" fill="none" stroke="#555866" stroke-width="2" stroke-linecap="round"/>
+
+    <rect x="276" y="1028" width="272" height="54" rx="17" fill="#F4F4F8"/>
+    <rect x="281" y="1033" width="82" height="44" rx="14" fill="#FFFFFF" stroke="#E3E4EC" stroke-width="1.5"/>
+    <text x="322" y="1062" text-anchor="middle" class="cn indigo" font-size="16" font-weight="620">标准</text>
+    <text x="409" y="1062" text-anchor="middle" class="cn muted" font-size="16">深入</text>
+    <text x="502" y="1062" text-anchor="middle" class="cn muted" font-size="16">最高</text>
+
+    <!-- input row -->
+    <rect x="183" y="1113" width="54" height="54" rx="18" fill="#F4F4F8"/>
+    <path d="M201 1140h18M210 1131v18" class="icon" stroke-width="2.7"/>
+    <rect x="251" y="1113" width="414" height="54" rx="18" fill="#F4F4F8"/>
+    <text x="276" y="1148" class="cn ink" font-size="19">你好</text>
+    <rect x="679" y="1109" width="62" height="62" rx="22" fill="#6254E8"/>
+    <path d="M694 1140h31M713 1128l12 12-12 12" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <rect x="361" y="1282" width="198" height="7" rx="3.5" fill="#D7D8DF"/>
+  </g>
+
+  <!-- RIGHT: CONVERSATION DRAWER -->
+  <rect x="1015" y="112" width="650" height="1200" rx="48" fill="#F9F9FC" filter="url(#shadow)"/>
+  <g clip-path="url(#rightScreen)">
+    <!-- dimmed screen behind drawer -->
+    <rect x="1015" y="112" width="650" height="1200" fill="#F9F9FC"/>
+    <text x="1057" y="154" class="cn ink" font-size="19" font-weight="650">12:52</text>
+    <rect x="1330" y="177" width="264" height="52" rx="18" fill="#FFFFFF" stroke="#E8E9F0" stroke-width="2"/>
+    <text x="1462" y="211" text-anchor="middle" class="cn ink" font-size="19">Terra · 日常</text>
+    <text x="1060" y="362" class="cn ink" font-size="42" font-weight="680">糖包，今天想聊什么？</text>
+    <rect x="1058" y="1028" width="562" height="172" rx="32" fill="#FFFFFF" stroke="#E1E3EC" stroke-width="2"/>
+    <rect x="1015" y="112" width="650" height="1200" fill="#161820" opacity="0.38"/>
+
+    <!-- drawer -->
+    <rect x="1015" y="112" width="552" height="1200" fill="#FCFCFE" filter="url(#softShadow)"/>
+
+    <!-- status bar -->
+    <text x="1057" y="154" class="cn ink" font-size="19" font-weight="650">12:52</text>
+
+    <!-- brand header -->
+    <g transform="translate(1057 184)">
+      <circle cx="22" cy="22" r="19" fill="#EFEDFF"/>
+      <path d="M5 17l9 5-9 5v-10z" fill="#DCD9FF"/>
+      <rect x="13" y="15" width="18" height="14" rx="5" fill="#6254E8"/>
+      <path d="M39 17l-9 5 9 5v-10z" fill="#DCD9FF"/>
+      <path d="M19 15l2 14M26 15l-2 14" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round"/>
+    </g>
+    <text x="1111" y="220" class="cn ink" font-size="25" font-weight="680">糖包</text>
+    <rect x="1489" y="184" width="48" height="48" rx="16" fill="#F3F3F8"/>
+    <path d="M1504 199l18 18M1522 199l-18 18" class="icon-muted" stroke-width="2.5"/>
+
+    <!-- new chat -->
+    <rect x="1057" y="264" width="478" height="62" rx="19" fill="#6254E8"/>
+    <path d="M1081 295h19M1090.5 285.5v19" fill="none" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round"/>
+    <text x="1118" y="303" class="cn" fill="#FFFFFF" font-size="20" font-weight="620">新建对话</text>
+    <path d="M1501 290l8 7-8 7" fill="none" stroke="#D9D5FF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- search -->
+    <rect x="1057" y="346" width="478" height="56" rx="18" fill="#F2F3F7"/>
+    <circle cx="1083" cy="374" r="9" fill="none" stroke="#7B7E8D" stroke-width="2.4"/>
+    <path d="M1089 381l7 7" class="icon-muted" stroke-width="2.4"/>
+    <text x="1111" y="381" class="cn muted" font-size="18">搜索会话</text>
+    <text x="1508" y="380" text-anchor="end" class="cn muted" font-size="15">⌘ K</text>
+
+    <!-- today -->
+    <text x="1057" y="455" class="cn muted" font-size="15" font-weight="620" letter-spacing="1">今天</text>
+
+    <g>
+      <rect x="1057" y="472" width="478" height="76" rx="18" fill="transparent"/>
+      <text x="1057" y="505" class="cn ink" font-size="18">整理今天的工作计划</text>
+      <text x="1057" y="532" class="cn muted" font-size="14">列出优先级与可执行步骤</text>
+      <text x="1525" y="505" text-anchor="end" class="cn muted" font-size="14">12:48</text>
+    </g>
+
+    <g>
+      <rect x="1057" y="552" width="478" height="76" rx="18" fill="transparent"/>
+      <text x="1057" y="585" class="cn ink" font-size="18">比较两款降噪耳机</text>
+      <text x="1057" y="612" class="cn muted" font-size="14">通勤、音质与佩戴体验</text>
+      <text x="1525" y="585" text-anchor="end" class="cn muted" font-size="14">11:20</text>
+    </g>
+
+    <g>
+      <rect x="1057" y="632" width="478" height="80" rx="18" fill="#EFEDFF"/>
+      <rect x="1057" y="649" width="4" height="46" rx="2" fill="#6254E8"/>
+      <text x="1057" y="668" class="cn ink" font-size="18">分析产品截图</text>
+      <text x="1057" y="695" class="cn muted" font-size="14">界面层级与交互问题</text>
+      <text x="1525" y="668" text-anchor="end" class="cn muted" font-size="14">09:36</text>
+    </g>
+
+    <!-- yesterday -->
+    <text x="1057" y="764" class="cn muted" font-size="15" font-weight="620" letter-spacing="1">昨天</text>
+    <g>
+      <rect x="1057" y="781" width="478" height="76" rx="18" fill="transparent"/>
+      <text x="1057" y="814" class="cn ink" font-size="18">七月旅行路线建议</text>
+      <text x="1057" y="841" class="cn muted" font-size="14">杭州出发，五天轻松行程</text>
+    </g>
+    <g>
+      <rect x="1057" y="861" width="478" height="76" rx="18" fill="transparent"/>
+      <text x="1057" y="894" class="cn ink" font-size="18">季度总结怎么写</text>
+      <text x="1057" y="921" class="cn muted" font-size="14">从成果、问题到下季计划</text>
+    </g>
+
+    <!-- bottom account -->
+    <line x1="1015" y1="1124" x2="1567" y2="1124" class="hair"/>
+    <circle cx="1087" cy="1174" r="26" fill="#272936"/>
+    <text x="1087" y="1183" text-anchor="middle" class="cn" fill="#FFFFFF" font-size="20" font-weight="620">沈</text>
+    <text x="1127" y="1168" class="cn ink" font-size="18" font-weight="620">个人空间</text>
+    <text x="1127" y="1193" class="cn muted" font-size="14">本地数据仅存此设备</text>
+    <rect x="1477" y="1145" width="58" height="58" rx="18" fill="#F2F3F7"/>
+    <circle cx="1506" cy="1174" r="8" fill="none" stroke="#666A78" stroke-width="2.4"/>
+    <path d="M1506 1159v5M1506 1184v5M1491 1174h5M1516 1174h5M1495 1163l4 4M1513 1181l4 4M1517 1163l-4 4M1499 1181l-4 4" class="icon-muted" stroke-width="2.1"/>
+    <text x="1506" y="1222" text-anchor="middle" class="cn muted" font-size="13">设置</text>
+
+    <rect x="1192" y="1282" width="198" height="7" rx="3.5" fill="#D7D8DF"/>
+  </g>
+
+  <!-- footer design tokens -->
+  <g transform="translate(135 1350)">
+    <circle cx="10" cy="0" r="10" fill="#6254E8"/>
+    <circle cx="42" cy="0" r="10" fill="#171821"/>
+    <circle cx="74" cy="0" r="10" fill="#EFEDFF" stroke="#DCD9FF"/>
+    <circle cx="106" cy="0" r="10" fill="#F9F9FC" stroke="#D9DBE5"/>
+    <text x="132" y="6" class="cn muted" font-size="16">低饱和靛紫 · 8pt 间距 · 原生移动端 · 克制阴影</text>
+  </g>
+</svg>

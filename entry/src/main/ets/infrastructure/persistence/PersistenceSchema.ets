@@ -24,20 +24,37 @@ export async function migrateTangbaoSchema(database: PersistenceGateway): Promis
         await database.execute(SCHEMA_V1_SQL[index]);
       }
     }
-    if (version < 2) {
-      for (let index = 0; index < SCHEMA_V2_SQL.length; index += 1) {
-        await database.execute(SCHEMA_V2_SQL[index]);
-      }
-    }
-    if (version < 3) {
-      for (let index = 0; index < SCHEMA_V3_SQL.length; index += 1) {
-        await database.execute(SCHEMA_V3_SQL[index]);
-      }
-    }
+    // A device can retain a partially migrated database while user_version is
+    // still zero (for example when a prior process stopped between ALTERs and
+    // the final PRAGMA). Check each additive column instead of re-running an
+    // ALTER TABLE that would reject an already-existing column.
+    await ensureColumn(database, 'messages', 'stream_owner', SCHEMA_V2_SQL[0]);
+    await ensureColumn(database, 'attachments', 'thumbnail_path', SCHEMA_V3_SQL[0]);
+    await ensureColumn(database, 'attachments', 'width', SCHEMA_V3_SQL[1]);
+    await ensureColumn(database, 'attachments', 'height', SCHEMA_V3_SQL[2]);
+    await ensureColumn(database, 'attachments', 'byte_size', SCHEMA_V3_SQL[3]);
     if (version !== TANGBAO_SCHEMA_VERSION) {
       await database.execute(`PRAGMA user_version = ${TANGBAO_SCHEMA_VERSION}`);
     }
   });
+}
+
+async function ensureColumn(
+  database: PersistenceGateway,
+  table: 'messages' | 'attachments',
+  column: string,
+  alterSql: string
+): Promise<void> {
+  const rows = await database.query('PRAGMA table_info(' + table + ')');
+  for (let index = 0; index < rows.length; index += 1) {
+    if (rows[index].get('name') === column) {
+      return;
+    }
+  }
+  // Any failure here is a real schema/storage failure. It must reach the
+  // transaction boundary rather than being mistaken for an already-applied
+  // migration and leaving the database in a poisoned partial state.
+  await database.execute(alterSql);
 }
 
 function readUserVersion(rows: Array<PersistenceRow>): number {

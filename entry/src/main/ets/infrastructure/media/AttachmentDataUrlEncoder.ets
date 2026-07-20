@@ -5,6 +5,7 @@ import { Attachment } from '../../domain/chat/ChatEntities';
 import { AttachmentRequestImagePort, RequestImageData } from '../../domain/ports/ChatPorts';
 import { MAX_NORMALIZED_IMAGE_BYTES } from '../../domain/media/MediaPolicies';
 import { validateAttachmentRelativePath } from '../persistence/PersistenceContracts';
+import { readExactFileBytes, SyncFileChunkReader } from './SyncFileReadPolicy';
 
 const MAX_REQUEST_IMAGES: number = 4;
 
@@ -49,11 +50,26 @@ export class AttachmentDataUrlEncoder implements AttachmentRequestImagePort {
       if (size !== attachment.byteSize || size < 1 || size > MAX_NORMALIZED_IMAGE_BYTES) {
         throw new Error('invalid normalized image length');
       }
-      const bytes = new ArrayBuffer(size);
-      fileIo.readSync(file.fd, bytes);
-      return bytes;
+      return readExactFileBytes(new FileIoSyncChunkReader(file.fd), size);
     } finally {
       fileIo.closeSync(file);
     }
+  }
+}
+
+class FileIoSyncChunkReader implements SyncFileChunkReader {
+  private readonly fd: number;
+
+  constructor(fd: number) {
+    this.fd = fd;
+  }
+
+  read(maximumBytes: number): ArrayBuffer {
+    const buffer = new ArrayBuffer(maximumBytes);
+    const bytesRead = fileIo.readSync(this.fd, buffer, { length: maximumBytes });
+    if (!Number.isInteger(bytesRead) || bytesRead < 0 || bytesRead > maximumBytes) {
+      throw new Error('invalid normalized image read count');
+    }
+    return bytesRead === maximumBytes ? buffer : buffer.slice(0, bytesRead);
   }
 }

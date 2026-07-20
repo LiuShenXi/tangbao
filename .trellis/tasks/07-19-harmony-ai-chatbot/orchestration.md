@@ -4,10 +4,10 @@
 
 | Role | Model | Reasoning | Responsibility |
 |---|---|---|---|
-| Root / Director | `gpt-5.6-sol` | `xhigh` | 架构、任务拆分、风险决策、冲突处理、最终验收 |
-| Implement worker | `gpt-5.6-terra` | `xhigh` | 按指定文件/阶段实现、运行局部检查、报告改动 |
-| Check worker | `gpt-5.6-terra` | `xhigh` | 独立审查、自修机械问题、运行全量质量门 |
-| Research worker | `gpt-5.6-terra` | `xhigh` | 只读研究并把结果写入 task research 目录 |
+| Root / Director | `gpt-5.6-sol` | 继承用户配置（当前 `high`） | 架构、任务拆分、风险决策、冲突处理、最终验收 |
+| Implement worker | `gpt-5.6-terra` | `high` | 按指定文件/阶段实现、运行局部检查、报告改动 |
+| Check worker | `gpt-5.6-terra` | `high` | 独立审查、自修机械问题、运行全量质量门 |
+| Research worker | `gpt-5.6-terra` | `high` | 只读研究并把结果写入 task research 目录 |
 
 ## Dispatch Policy
 
@@ -26,12 +26,13 @@
 - Trellis channel worker 上限：3，空闲 5 分钟自动清理。
 - 常态编排：1 Implement → 1 Check，顺序执行。
 - 只有互不写同一文件的任务才并行；并行不是默认。
-- `xhigh` 会增加延迟与 token；保留给实现、审查和关键研究，不派发无边界的开放任务。
+- Root 不设置项目级思考强度，继承用户配置；当前用户配置为 `high`。
+- 子代理统一使用 `high`，在保持审查质量的同时降低等待时间；不派发无边界的开放任务。
 
 ## Runtime Notes
 
-- `.codex/config.toml` 只设置项目模型/推理默认值，不设置或复制 provider、Base URL、API Key。
+- `.codex/config.toml` 只设置项目模型，不覆盖用户级思考强度，也不设置或复制 provider、Base URL、API Key。
 - Desktop Codex 与 VS Code Codex 的连接 profile 仍然独立。
-- 当前已经打开的主线程可能不会热加载新的项目模型设置；新线程/重新加载项目后主代理默认使用 Sol xhigh。
+- 当前已经打开的主线程可能不会热加载项目配置变更；新线程/重新加载项目后主代理使用 Sol，并继承用户级思考强度。
 - Native Codex subagents use `.codex/agents/trellis-*.toml`.
 - Trellis channel workers use `.trellis/agents/{implement,check}.md`; channel runtime inherits project reasoning defaults and pins the worker model to Terra.

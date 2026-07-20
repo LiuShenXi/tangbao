@@ -1,0 +1,245 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1220" viewBox="0 0 1800 1220" fill="none">
+  <title>糖包 Composer 修订评审板</title>
+  <desc>展示正常输入、生成中与思考强度展开三种状态。输入区无外层巨型容器，采用统一 48vp 控件和单线条矢量图标。</desc>
+  <defs>
+    <linearGradient id="pageGlow" x1="1260" y1="60" x2="1580" y2="350" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#EDEBFF"/>
+      <stop offset="1" stop-color="#F8F8FD" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="sugarFold" x1="0" y1="0" x2="130" y2="0" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#A29AF4" stop-opacity="0"/>
+      <stop offset=".45" stop-color="#6B61DD"/>
+      <stop offset="1" stop-color="#C9C5FF" stop-opacity=".16"/>
+    </linearGradient>
+    <filter id="panelShadow" x="-20%" y="-10%" width="140%" height="130%">
+      <feDropShadow dx="0" dy="9" stdDeviation="16" flood-color="#312D67" flood-opacity=".08"/>
+    </filter>
+    <filter id="menuShadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#312D67" flood-opacity=".13"/>
+    </filter>
+    <clipPath id="screenA"><rect x="100" y="302" width="500" height="746" rx="28"/></clipPath>
+    <clipPath id="screenB"><rect x="650" y="302" width="500" height="746" rx="28"/></clipPath>
+    <clipPath id="screenC"><rect x="1200" y="302" width="500" height="746" rx="28"/></clipPath>
+    <g id="chevron">
+      <path d="M8 10.5L12 14.5L16 10.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <g id="clipIcon">
+      <path d="M18.7 11.1L11.2 18.6C9.25 20.55 6.1 20.55 4.15 18.6C2.2 16.65 2.2 13.5 4.15 11.55L12.55 3.15C14.15 1.55 16.75 1.55 18.35 3.15C19.95 4.75 19.95 7.35 18.35 8.95L9.92 17.38C8.87 18.43 7.17 18.43 6.12 17.38C5.07 16.33 5.07 14.63 6.12 13.58L13.6 6.1" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <g id="planeIcon">
+      <path d="M20.35 3.75L10.2 13.9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M20.35 3.75L14.05 20.25L10.2 13.9L3.85 10.05L20.35 3.75Z" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <g id="stopIcon"><rect x="7" y="7" width="10" height="10" rx="2.2" fill="currentColor"/></g>
+    <g id="sparkIcon">
+      <path d="M12 3.5L13.4 9.6L19.5 11L13.4 12.4L12 18.5L10.6 12.4L4.5 11L10.6 9.6L12 3.5Z" fill="currentColor"/>
+    </g>
+  </defs>
+
+  <!-- Cold white review canvas: no glass, no heavy shadow language. -->
+  <rect width="1800" height="1220" fill="#F8F8FC"/>
+  <path d="M0 0H1800V175C1470 114 1130 137 844 188C529 244 237 207 0 154V0Z" fill="#F4F4FB"/>
+  <circle cx="1516" cy="123" r="226" fill="url(#pageGlow)"/>
+  <path d="M100 210H1700" stroke="#E4E3EF"/>
+  <path d="M100 210H232" stroke="url(#sugarFold)" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Board title -->
+  <text x="100" y="81" fill="#807C9F" font-family="PingFang SC, -apple-system, sans-serif" font-size="15" font-weight="700" letter-spacing="3.2">TANGBAO · COMPOSER REVIEW</text>
+  <text x="100" y="132" fill="#25223F" font-family="PingFang SC, -apple-system, sans-serif" font-size="38" font-weight="700" letter-spacing="-.8">输入区修订：把选择留在上方，把发送留在同一条基线</text>
+  <text x="102" y="170" fill="#77738E" font-family="PingFang SC, -apple-system, sans-serif" font-size="18">冷白、低饱和靛紫 · HarmonyOS / PingFang · 一层轻 surface，无外层大框</text>
+  <g transform="translate(1487 76)">
+    <rect width="213" height="45" rx="22.5" fill="#FFFFFF"/>
+    <circle cx="23" cy="22.5" r="5" fill="#6A60DD"/>
+    <text x="39" y="27.7" fill="#5F5A78" font-family="PingFang SC, -apple-system, sans-serif" font-size="14" font-weight="600">v2 · 48vp 基线</text>
+  </g>
+
+  <!-- State headings -->
+  <g font-family="PingFang SC, -apple-system, sans-serif">
+    <text x="100" y="264" fill="#8A86A4" font-size="13" font-weight="700" letter-spacing="2.2">STATE 01</text>
+    <text x="100" y="289" fill="#2B2845" font-size="21" font-weight="700">正常输入</text>
+    <text x="650" y="264" fill="#8A86A4" font-size="13" font-weight="700" letter-spacing="2.2">STATE 02</text>
+    <text x="650" y="289" fill="#2B2845" font-size="21" font-weight="700">生成中</text>
+    <text x="1200" y="264" fill="#8A86A4" font-size="13" font-weight="700" letter-spacing="2.2">STATE 03</text>
+    <text x="1200" y="289" fill="#2B2845" font-size="21" font-weight="700">思考强度展开</text>
+  </g>
+
+  <!-- Screen 01: normal input -->
+  <g filter="url(#panelShadow)">
+    <rect x="100" y="302" width="500" height="746" rx="28" fill="#FFFFFF"/>
+  </g>
+  <g clip-path="url(#screenA)" font-family="PingFang SC, -apple-system, sans-serif">
+    <rect x="100" y="302" width="500" height="746" fill="#FFFFFF"/>
+    <path d="M100 371H600" stroke="#EEEDF5"/>
+    <text x="132" y="342" fill="#302C4E" font-size="17" font-weight="700">聊天</text>
+    <g transform="translate(530.5 321.5) scale(.95)" style="color:#6158D7"><use href="#sparkIcon"/></g>
+    <text x="132" y="422" fill="#27233F" font-size="20" font-weight="700">想做一份周末路线</text>
+    <text x="132" y="453" fill="#89859D" font-size="15">今天 14:26</text>
+    <rect x="253" y="493" width="277" height="72" rx="18" fill="#6860DA"/>
+    <text x="277" y="525" fill="#FFFFFF" font-size="17" font-weight="600">帮我规划两天的城市漫游，</text>
+    <text x="277" y="550" fill="#FFFFFF" font-size="17" font-weight="600">想避开太拥挤的地方</text>
+    <g transform="translate(132 613)">
+      <circle cx="10" cy="10" r="10" fill="#EEEFFD"/>
+      <g transform="translate(-2 -2) scale(.67)" style="color:#7067E1"><use href="#sparkIcon"/></g>
+      <text x="31" y="15" fill="#57516F" font-size="15" font-weight="700">糖包</text>
+      <text x="76" y="15" fill="#9894A9" font-size="13">Terra</text>
+    </g>
+    <text x="132" y="663" fill="#45405C" font-size="17">可以，先告诉我你更偏向散步、展览，</text>
+    <text x="132" y="690" fill="#45405C" font-size="17">还是想留出一点安静吃饭的时间？</text>
+    <path d="M132 735H252" stroke="url(#sugarFold)" stroke-width="3" stroke-linecap="round"/>
+    <text x="132" y="765" fill="#8D89A0" font-size="14">我会按你的节奏安排。</text>
+
+    <!-- Composer is intentionally placed directly on page background. -->
+    <path d="M128 828H572" stroke="#ECEBF4"/>
+    <text x="132" y="856" fill="#858198" font-size="12" font-weight="600">思考强度</text>
+    <g transform="translate(132 868)">
+      <rect width="88" height="30" rx="10" fill="#F1F0FA"/>
+      <text x="14" y="20.5" fill="#4E4777" font-size="14" font-weight="650">标准</text>
+      <g transform="translate(60 3) scale(.76)" style="color:#706A88"><use href="#chevron"/></g>
+    </g>
+    <!-- exact 48vp baseline: attachment, textarea, send -->
+    <g transform="translate(132 918)">
+      <rect width="48" height="48" rx="14" fill="#F3F2F9"/>
+      <g transform="translate(12 12)" style="color:#706A88"><use href="#clipIcon"/></g>
+      <rect x="56" width="280" height="48" rx="14" fill="#F5F4FA"/>
+      <text x="72" y="29.5" fill="#A19DB2" font-size="16">输入你的问题…</text>
+      <rect x="344" width="48" height="48" rx="14" fill="#655CDD"/>
+      <g transform="translate(356 12)" style="color:#FFFFFF"><use href="#planeIcon"/></g>
+    </g>
+    <text x="132" y="1008" fill="#AAA7B8" font-size="12">内容仅发送到你配置的 AI 服务</text>
+  </g>
+
+  <!-- Screen 02: generation; the action position and width never change. -->
+  <g filter="url(#panelShadow)">
+    <rect x="650" y="302" width="500" height="746" rx="28" fill="#FFFFFF"/>
+  </g>
+  <g clip-path="url(#screenB)" font-family="PingFang SC, -apple-system, sans-serif">
+    <rect x="650" y="302" width="500" height="746" fill="#FFFFFF"/>
+    <path d="M650 371H1150" stroke="#EEEDF5"/>
+    <text x="682" y="342" fill="#302C4E" font-size="17" font-weight="700">聊天</text>
+    <g transform="translate(1080.5 321.5) scale(.95)" style="color:#6158D7"><use href="#sparkIcon"/></g>
+    <text x="682" y="422" fill="#27233F" font-size="20" font-weight="700">分析本周的内容节奏</text>
+    <text x="682" y="453" fill="#89859D" font-size="15">今天 14:28</text>
+    <rect x="785" y="493" width="285" height="72" rx="18" fill="#6860DA"/>
+    <text x="809" y="525" fill="#FFFFFF" font-size="17" font-weight="600">继续分析内容节奏，</text>
+    <text x="809" y="550" fill="#FFFFFF" font-size="17" font-weight="600">给我三个可执行的改动</text>
+    <g transform="translate(682 613)">
+      <circle cx="10" cy="10" r="10" fill="#EEEFFD"/>
+      <g transform="translate(-2 -2) scale(.67)" style="color:#7067E1"><use href="#sparkIcon"/></g>
+      <text x="31" y="15" fill="#57516F" font-size="15" font-weight="700">糖包</text>
+      <text x="76" y="15" fill="#9894A9" font-size="13">Terra</text>
+    </g>
+    <text x="682" y="663" fill="#45405C" font-size="17">我先从发布频率、栏目比例和反馈信号…</text>
+    <g transform="translate(682 694)">
+      <circle cx="4" cy="4" r="4" fill="#6B61DD"/>
+      <circle cx="18" cy="4" r="4" fill="#AAA5F3"/>
+      <circle cx="32" cy="4" r="4" fill="#DDD9FF"/>
+      <text x="48" y="9" fill="#716C87" font-size="14" font-weight="600">正在思考</text>
+    </g>
+    <path d="M682 731H818" stroke="url(#sugarFold)" stroke-width="3" stroke-linecap="round"/>
+    <path d="M682 828H1122" stroke="#ECEBF4"/>
+    <text x="682" y="856" fill="#858198" font-size="12" font-weight="600">思考强度</text>
+    <g transform="translate(682 868)">
+      <rect width="88" height="30" rx="10" fill="#F1F0FA"/>
+      <text x="14" y="20.5" fill="#4E4777" font-size="14" font-weight="650">标准</text>
+      <g transform="translate(60 3) scale(.76)" style="color:#706A88"><use href="#chevron"/></g>
+    </g>
+    <!-- Optional process feedback occupies the reserved content slot, not the row itself. -->
+    <g transform="translate(682 904)">
+      <rect width="408" height="30" rx="9" fill="#F6F5FE"/>
+      <circle cx="14" cy="15" r="4" fill="#7067E1"/>
+      <text x="27" y="19.5" fill="#696482" font-size="12.5" font-weight="600">正在生成，可随时停止</text>
+    </g>
+    <!-- Same 48vp geometry and same textarea width as State 01. -->
+    <g transform="translate(682 942)">
+      <rect width="48" height="48" rx="14" fill="#F3F2F9"/>
+      <g transform="translate(12 12)" style="color:#A09CAF"><use href="#clipIcon"/></g>
+      <rect x="56" width="280" height="48" rx="14" fill="#F5F4FA"/>
+      <text x="72" y="29.5" fill="#79748D" font-size="16">继续补充你的要求</text>
+      <rect x="344" width="48" height="48" rx="14" fill="#655CDD"/>
+      <g transform="translate(356 12)" style="color:#FFFFFF"><use href="#stopIcon"/></g>
+    </g>
+    <text x="682" y="1026" fill="#AAA7B8" font-size="12">停止后会保留已生成的内容</text>
+  </g>
+
+  <!-- Screen 03: selector menu is anchored to the left, outside the input row. -->
+  <g filter="url(#panelShadow)">
+    <rect x="1200" y="302" width="500" height="746" rx="28" fill="#FFFFFF"/>
+  </g>
+  <g clip-path="url(#screenC)" font-family="PingFang SC, -apple-system, sans-serif">
+    <rect x="1200" y="302" width="500" height="746" fill="#FFFFFF"/>
+    <path d="M1200 371H1700" stroke="#EEEDF5"/>
+    <text x="1232" y="342" fill="#302C4E" font-size="17" font-weight="700">聊天</text>
+    <g transform="translate(1630.5 321.5) scale(.95)" style="color:#6158D7"><use href="#sparkIcon"/></g>
+    <text x="1232" y="422" fill="#27233F" font-size="20" font-weight="700">准备一次图片分析</text>
+    <text x="1232" y="453" fill="#89859D" font-size="15">今天 14:31</text>
+    <rect x="1345" y="493" width="275" height="72" rx="18" fill="#6860DA"/>
+    <text x="1369" y="525" fill="#FFFFFF" font-size="17" font-weight="600">这张图适合做成</text>
+    <text x="1369" y="550" fill="#FFFFFF" font-size="17" font-weight="600">哪种风格的封面？</text>
+    <g transform="translate(1232 613)">
+      <circle cx="10" cy="10" r="10" fill="#EEEFFD"/>
+      <g transform="translate(-2 -2) scale(.67)" style="color:#7067E1"><use href="#sparkIcon"/></g>
+      <text x="31" y="15" fill="#57516F" font-size="15" font-weight="700">糖包</text>
+      <text x="76" y="15" fill="#9894A9" font-size="13">Terra</text>
+    </g>
+    <text x="1232" y="663" fill="#45405C" font-size="17">可以。你更在意清晰传达，还是更想要</text>
+    <text x="1232" y="690" fill="#45405C" font-size="17">一种有记忆点的氛围？</text>
+    <path d="M1232 735H1352" stroke="url(#sugarFold)" stroke-width="3" stroke-linecap="round"/>
+    <path d="M1228 828H1672" stroke="#ECEBF4"/>
+    <text x="1232" y="856" fill="#858198" font-size="12" font-weight="600">思考强度</text>
+
+    <!-- Compact selector: anchored left, no centering and no relation to the text field. -->
+    <g transform="translate(1232 868)">
+      <rect width="88" height="30" rx="10" fill="#ECEBFC"/>
+      <text x="14" y="20.5" fill="#4E4777" font-size="14" font-weight="650">标准</text>
+      <g transform="translate(60 3) scale(.76)" style="color:#5C55B9"><use href="#chevron"/></g>
+    </g>
+    <!-- Menu opens upward to protect the input's baseline; it is a local overlay, not a new composer shell. -->
+    <g filter="url(#menuShadow)" transform="translate(1232 650)">
+      <rect width="220" height="202" rx="16" fill="#FFFFFF"/>
+      <rect x="8" y="8" width="204" height="52" rx="10" fill="#F0EFFF"/>
+      <path d="M23 34L27 38L34 29" stroke="#655CDD" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="49" y="40" fill="#4C4579" font-size="15" font-weight="700">标准</text>
+      <text x="165" y="40" fill="#827D9B" font-size="12">推荐</text>
+      <text x="24" y="91" fill="#49445E" font-size="15" font-weight="600">深入</text>
+      <path d="M24 110H196" stroke="#F0EFF5"/>
+      <text x="24" y="141" fill="#49445E" font-size="15" font-weight="600">最高</text>
+      <text x="24" y="169" fill="#8B869D" font-size="12.5">更慢 / 消耗更多</text>
+    </g>
+
+    <!-- Main row stays fixed; attachment preview (if any) would occupy the 904–934 slot. -->
+    <g transform="translate(1232 918)">
+      <rect width="48" height="48" rx="14" fill="#F3F2F9"/>
+      <g transform="translate(12 12)" style="color:#706A88"><use href="#clipIcon"/></g>
+      <rect x="56" width="280" height="48" rx="14" fill="#F5F4FA"/>
+      <text x="72" y="29.5" fill="#A19DB2" font-size="16">输入你的问题…</text>
+      <rect x="344" width="48" height="48" rx="14" fill="#655CDD"/>
+      <g transform="translate(356 12)" style="color:#FFFFFF"><use href="#planeIcon"/></g>
+    </g>
+    <text x="1232" y="1008" fill="#AAA7B8" font-size="12">选择后立即作用于下一次回答</text>
+  </g>
+
+  <!-- All panels receive only an app-screen edge; no card is wrapped around the composer itself. -->
+  <rect x="100.5" y="302.5" width="499" height="745" rx="27.5" stroke="#E9E8F0"/>
+  <rect x="650.5" y="302.5" width="499" height="745" rx="27.5" stroke="#E9E8F0"/>
+  <rect x="1200.5" y="302.5" width="499" height="745" rx="27.5" stroke="#E9E8F0"/>
+
+  <!-- Review annotations -->
+  <g font-family="PingFang SC, -apple-system, sans-serif">
+    <path d="M132 1089H1668" stroke="#E2E1EB"/>
+    <g transform="translate(132 1129)">
+      <circle cx="6" cy="6" r="4" fill="#6B61DD"/>
+      <text x="21" y="11" fill="#5B566E" font-size="15" font-weight="600">主行只保留：附件 · 文本输入 · 发送 / 停止</text>
+    </g>
+    <g transform="translate(650 1129)">
+      <path d="M0 6H58" stroke="#A6A1B8"/>
+      <path d="M0 1V11M58 1V11" stroke="#A6A1B8"/>
+      <text x="70" y="11" fill="#5B566E" font-size="15" font-weight="600">48vp × 48vp，共用高度、圆角和中线</text>
+    </g>
+    <g transform="translate(1232 1129)">
+      <path d="M0 0L6 6L0 12" stroke="#6B61DD" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="20" y="11" fill="#5B566E" font-size="15" font-weight="600">生成时仅替换同一位置的动作图标</text>
+    </g>
+    <text x="100" y="1174" fill="#8E8AA0" font-size="14">审阅要点：强度在输入条外部左对齐；菜单只依附强度控件；附件缩略图与错误反馈占内容槽，不干扰主行对齐。</text>
+    <text x="1700" y="1174" text-anchor="end" fill="#6D668B" font-size="13" font-weight="700" letter-spacing="1.7">TANGBAO / HARMONYOS</text>
+  </g>
+</svg>

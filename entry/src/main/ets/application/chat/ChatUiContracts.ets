@@ -1,15 +1,44 @@
-import { ChatMessage, ChatSession, SearchSource } from '../../domain/chat/ChatEntities';
+import { Attachment, ChatMessage, ChatSession, SearchSource } from '../../domain/chat/ChatEntities';
+import { AppError } from '../../domain/common/AppError';
 import { ReasoningEffort } from '../../domain/model/ModelProfile';
 import { RequestPhase } from '../../domain/request/RequestState';
 import { normalizeOpenableUrl } from '../../domain/url/UrlPolicy';
 
-/** Fixed, local starters. Selecting one must never invoke the network. */
-export const CHAT_SUGGESTIONS: Array<string> = [
-  '帮我分析一张图片',
-  '查询近期信息',
-  '帮我进行文字创作',
-  '帮我比较两个选择'
+export type ChatSuggestionKind = 'image' | 'search' | 'writing' | 'compare';
+
+/** Fixed local card content. Selecting one must never invoke the network. */
+export interface ChatSuggestion {
+  readonly prompt: string;
+  readonly title: string;
+  readonly detail: string;
+  readonly kind: ChatSuggestionKind;
+}
+
+export const CHAT_SUGGESTIONS: Array<ChatSuggestion> = [
+  { prompt: '帮我分析一张图片', title: '分析一张图片', detail: '识别内容，提取重点', kind: 'image' },
+  { prompt: '查询近期信息', title: '查询近期信息', detail: '搜索动态，快速核实', kind: 'search' },
+  { prompt: '帮我进行文字创作', title: '帮我写点东西', detail: '从初稿到修改润色', kind: 'writing' },
+  { prompt: '帮我比较两个选择', title: '比较两个选择', detail: '梳理差异，辅助判断', kind: 'compare' }
 ];
+
+export type DrawerSessionGroup = 'today' | 'yesterday' | 'earlier';
+
+/**
+ * The drawer deliberately has no icon/leading-slot field. A title, its real
+ * update time and selected state are the complete safe local-session display.
+ */
+export interface DrawerSessionRow {
+  readonly id: string;
+  readonly title: string;
+  readonly updatedAtText: string;
+  readonly selected: boolean;
+}
+
+export interface DrawerSessionSection {
+  readonly group: DrawerSessionGroup;
+  readonly label: string;
+  readonly rows: Array<DrawerSessionRow>;
+}
 
 export type ChatListChangeKind = 'none' | 'last' | 'append' | 'reload';
 
@@ -122,6 +151,17 @@ export function sourcesForMessage(sources: Array<SearchSource>, messageId: strin
   return result;
 }
 
+/** Message-id projection keeps persisted image thumbnails attached to their user turn. */
+export function attachmentsForMessage(attachments: Array<Attachment>, messageId: string): Array<Attachment> {
+  const result: Array<Attachment> = [];
+  for (let index = 0; index < attachments.length; index += 1) {
+    if (attachments[index].messageId === messageId) {
+      result.push(attachments[index]);
+    }
+  }
+  return result;
+}
+
 export function effortLabel(effort: ReasoningEffort): string {
   if (effort === 'high') {
     return '深入';
@@ -155,11 +195,118 @@ export function sortedSessions(sessions: Array<ChatSession>): Array<ChatSession>
   return sessions.slice().sort((left: ChatSession, right: ChatSession): number => right.updatedAt - left.updatedAt);
 }
 
-export function canRestartMessage(message: ChatMessage): boolean {
-  return message.role === 'assistant' && (
-    message.status === 'completed' || message.status === 'failed' ||
-    message.status === 'cancelled' || message.status === 'interrupted'
-  );
+/** Filters only the local session title and retains the shared recent-first policy. */
+export function matchingSessions(sessions: Array<ChatSession>, titleQuery: string): Array<ChatSession> {
+  const query = titleQuery.trim().toLowerCase();
+  if (query.length === 0) {
+    return sortedSessions(sessions);
+  }
+  const matches: Array<ChatSession> = [];
+  for (let index = 0; index < sessions.length; index += 1) {
+    const session = sessions[index];
+    if (session.title.toLowerCase().indexOf(query) >= 0) {
+      matches.push(session);
+    }
+  }
+  return sortedSessions(matches);
+}
+
+/**
+ * Builds deterministic local drawer sections without introducing message
+ * previews, account data, leading icons, or a second session ordering policy.
+ */
+export function drawerSessionSections(
+  sessions: Array<ChatSession>,
+  currentSessionId: string,
+  titleQuery: string,
+  now: number
+): Array<DrawerSessionSection> {
+  const today: Array<DrawerSessionRow> = [];
+  const yesterday: Array<DrawerSessionRow> = [];
+  const earlier: Array<DrawerSessionRow> = [];
+  const matched = matchingSessions(sessions, titleQuery);
+  for (let index = 0; index < matched.length; index += 1) {
+    const session = matched[index];
+    const row: DrawerSessionRow = {
+      id: session.id,
+      title: session.title,
+      updatedAtText: sessionUpdatedAtText(session.updatedAt),
+      selected: session.id === currentSessionId
+    };
+    const group = sessionDayGroup(session.updatedAt, now);
+    if (group === 'today') {
+      today.push(row);
+    } else if (group === 'yesterday') {
+      yesterday.push(row);
+    } else {
+      earlier.push(row);
+    }
+  }
+  const sections: Array<DrawerSessionSection> = [];
+  if (today.length > 0) {
+    sections.push({ group: 'today', label: '今天', rows: today });
+  }
+  if (yesterday.length > 0) {
+    sections.push({ group: 'yesterday', label: '昨天', rows: yesterday });
+  }
+  if (earlier.length > 0) {
+    sections.push({ group: 'earlier', label: '更早', rows: earlier });
+  }
+  return sections;
+}
+
+function sessionDayGroup(updatedAt: number, now: number): DrawerSessionGroup {
+  const daysApart = calendarDayNumber(now) - calendarDayNumber(updatedAt);
+  if (daysApart <= 0) {
+    return 'today';
+  }
+  if (daysApart === 1) {
+    return 'yesterday';
+  }
+  return 'earlier';
+}
+
+function calendarDayNumber(value: number): number {
+  const date = new Date(value);
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000;
+}
+
+function sessionUpdatedAtText(value: number): string {
+  const date = new Date(value);
+  return (date.getMonth() + 1).toString() + '月' + date.getDate().toString() + '日 ' +
+    paddedNumber(date.getHours()) + ':' + paddedNumber(date.getMinutes());
+}
+
+function paddedNumber(value: number): string {
+  return value < 10 ? '0' + value.toString() : value.toString();
+}
+
+export function canRestartMessage(message: ChatMessage, retryableFailure: boolean = false): boolean {
+  if (message.role !== 'assistant') {
+    return false;
+  }
+  if (message.status === 'failed') {
+    return retryableFailure;
+  }
+  return message.status === 'completed' || message.status === 'cancelled' || message.status === 'interrupted';
+}
+
+/**
+ * Keeps terminal-reply recovery presentation tied to the typed error rather
+ * than error wording. In particular, no provider text is ever inspected by
+ * the chat surface to decide whether it can offer a recovery action.
+ */
+export type ChatFailureAction = 'retry' | 'settings' | 'none';
+
+export function chatFailureAction(error: AppError | undefined): ChatFailureAction {
+  if (error === undefined || error.kind === 'cancelled') {
+    return 'none';
+  }
+  if (error.kind === 'authentication' ||
+    (error.kind === 'storageFailure' && error.code === 'preflight_configuration')) {
+    return 'settings';
+  }
+  return error.retryable ? 'retry' : 'none';
 }
 
 export function safeLinkForOpen(value: string): string | undefined {
@@ -167,8 +314,54 @@ export function safeLinkForOpen(value: string): string | undefined {
   return normalized.valid ? normalized.value : undefined;
 }
 
-export function genericChatError(): string {
-  return '本次回答没有完成，请重试。';
+/** Map only the typed safe category to local UI copy; never render provider text. */
+export function chatErrorMessage(error: AppError | undefined): string {
+  if (error === undefined) {
+    return '暂时无法完成请求，请重试。';
+  }
+  if (error.kind === 'authentication') {
+    return 'API Key 无效或无权限，请到设置中检查。';
+  }
+  if (error.kind === 'rateLimited') {
+    return '请求过于频繁，请稍后重试。';
+  }
+  if (error.kind === 'timeout') {
+    return '请求超时，请重试。';
+  }
+  if (error.kind === 'networkUnavailable') {
+    if (error.code === 'server_no_response') {
+      return '服务端未返回图片请求结果，请重试或减少图片数量。';
+    }
+    return '网络连接异常，请检查网络后重试。';
+  }
+  if (error.kind === 'invalidRequest') {
+    if (error.code === 'http_413' || error.code === 'request_body_too_large') {
+      return '图片请求过大，请减少图片数量或重新选择后重试。';
+    }
+    if (error.code === 'image_unavailable' || error.code === 'image_encode') {
+      return '图片暂时无法读取，请重新选择后重试。';
+    }
+    return '请求内容或模型配置不兼容，请修改问题、移除图片或检查模型设置。';
+  }
+  if (error.kind === 'searchUnsupported') {
+    return '当前服务暂不支持联网搜索，请重试或检查模型设置。';
+  }
+  if (error.kind === 'interrupted') {
+    return '回答连接意外中断，请重试。';
+  }
+  if (error.kind === 'storageFailure') {
+    if (error.code === 'preflight_configuration') {
+      return '本地配置暂不可用，请到设置检查后重试。';
+    }
+    if (error.code === 'preflight_media') {
+      return '图片暂时无法保存，请重新选择后重试。';
+    }
+    return '本地数据保存失败，请重试。';
+  }
+  if (error.kind === 'cancelled') {
+    return '';
+  }
+  return '暂时无法完成请求，请重试。';
 }
 
 function stablePrefixMatches(previous: Array<ChatMessage>, next: Array<ChatMessage>): boolean {

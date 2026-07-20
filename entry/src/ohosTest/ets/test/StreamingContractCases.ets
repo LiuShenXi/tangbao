@@ -39,6 +39,17 @@ export function verifyRequestBuilderUsesBothModelsAllEffortsAndTwelveTurns(): vo
       assertCondition(built.body.store === false && built.body.stream, 'Streaming requests must be non-stored.');
       assertCondition(built.body.input.length === 25, 'Only the latest twelve complete text turns plus the current message may be sent.');
       assertCondition(built.body.input[0].content[0].text === 'u3', 'The oldest two turns must be excluded at the request boundary.');
+      for (let historyIndex = 0; historyIndex < built.body.input.length - 1; historyIndex += 1) {
+        const historical = built.body.input[historyIndex];
+        assertCondition(
+          historical.content[0].type === (historical.role === 'assistant' ? 'output_text' : 'input_text'),
+          'Responses history must encode user text as input_text and assistant text as output_text.'
+        );
+      }
+      assertCondition(
+        built.body.input[built.body.input.length - 1].content[0].type === 'input_text',
+        'The current user message must remain input_text.'
+      );
       assertExactToolFields(built.body);
       assertCondition(built.bodyText.indexOf('fixture-credential') < 0, 'A request body must never contain a credential.');
     }
@@ -137,8 +148,16 @@ export function verifyResponsesDecoderLifecycleReasoningUsageSourcesAndSafety():
   assertCondition(decoder.decode('{"type":"response.in_progress"}').events.length === 0, 'In-progress must not duplicate started.');
   const delta = decoder.decode('{"type":"response.output_text.delta","delta":"你好"}').events;
   assertCondition(delta.length === 1 && delta[0].kind === 'textDelta' && delta[0].delta === '你好', 'A text delta must be emitted exactly once.');
-  const done = decoder.decode('{"type":"response.output_text.done","text":"你好"}').events;
-  assertCondition(done.length === 0, 'Output text done must never duplicate streamed text.');
+  const done = decoder.decode('{"type":"response.output_text.done","text":"你好"}');
+  assertCondition(done.events.length === 0 && done.outputTextDone === true, 'Output text done must mark a terminal text signal without duplicating streamed text.');
+  const finalTextOnly = new ResponsesEventDecoder('assistant-final-text').decode(
+    '{"type":"response.output_text.done","text":"完整回答"}'
+  );
+  assertCondition(
+    finalTextOnly.outputTextDone === true && finalTextOnly.events.length === 1 && finalTextOnly.events[0].kind === 'textDelta' &&
+      finalTextOnly.events[0].delta === '完整回答',
+    'A compatible final-text-only event must preserve its text exactly once.'
+  );
   const reasoning = decoder.decode('{"type":"response.output_item.added","item":{"type":"reasoning","summary":"private reasoning"}}').events;
   assertCondition(reasoning.length === 1 && reasoning[0].kind === 'reasoningStarted' && reasoning[0].delta === undefined, 'Reasoning exposes status only and discards reasoning text.');
 
@@ -179,7 +198,11 @@ export async function verifyStreamTransportOrderingStatusCancellationAndCloseRul
   request!.resolveStatus(200);
   await settle();
   assertCondition(eventKinds(observer.events) === 'textDelta,usage,completed', 'A successful status must parse queued SSE bytes and complete without DONE.');
-  assertCondition(request!.destroyCount === 1 && request!.startCount === 1 && !request!.usingCache && request!.connectTimeout > 0 && request!.readTimeout > 0, 'A request must be single-use, uncached, finite, and destroyed once.');
+  assertCondition(
+    request!.destroyCount === 1 && request!.startCount === 1 && !request!.usingCache &&
+      request!.connectTimeout === 60_000 && request!.readTimeout === 300_000,
+    'A request must be single-use, uncached, allow the provider a bounded 60-second first-header window, and be destroyed once.'
+  );
   request!.emitData(sse('{"type":"response.output_text.delta","delta":"late"}') );
   assertCondition(eventKinds(observer.events) === 'textDelta,usage,completed', 'Late callbacks after completion must be ignored.');
   cancellation.cancel();
@@ -278,12 +301,53 @@ export async function verifyStreamTransportOrderingStatusCancellationAndCloseRul
   assertCondition(reporter.types.length === 0, 'Known events must not report unknown payload values.');
 }
 
+export async function verifyStreamTransportHandlesPreStatusBurstsAndFinalTextCompletion(): Promise<void> {
+  const observer = new FixtureObserver();
+  const gateway = new FixtureGateway();
+  const transport = new ResponsesStreamTransport(new FixtureVault(), gateway);
+  await transport.stream(streamInput('assistant-pre-status-burst'), observer);
+  await settle();
+
+  const request = gateway.request;
+  assertCondition(request !== undefined, 'A pre-status burst test requires a started stream request.');
+  for (let index = 0; index < 17; index += 1) {
+    request!.emitData(sse('{"type":"response.output_text.delta","delta":"' + index.toString() + '"}'));
+  }
+  request!.emitData(sse('{"type":"response.output_text.done","text":"012345678910111213141516"}'));
+  request!.emitEnd();
+  request!.resolveStatus(200);
+  await settle();
+
+  let deltaCount = 0;
+  for (let index = 0; index < observer.events.length; index += 1) {
+    if (observer.events[index].kind === 'textDelta') {
+      deltaCount += 1;
+    }
+  }
+  assertCondition(
+    deltaCount === 17 && observer.events.length === 18 && observer.events[17].kind === 'completed' && request!.destroyCount === 1,
+    'More than sixteen pre-status chunks must stay bounded, retain every delta, and complete after a clean final text signal.'
+  );
+}
+
 export function verifySafeHttpAndNetworkErrorMapping(): void {
   assertCondition(mapHttpStatus(429).kind === 'rateLimited' && mapHttpStatus(503).kind === 'networkUnavailable', 'HTTP status mapping must be safe and actionable.');
-  assertCondition(mapHttpStatus(422).kind === 'invalidRequest' && mapHttpStatus(401).kind === 'authentication', 'HTTP client failures must retain only safe categories.');
+  assertCondition(
+    mapHttpStatus(422).kind === 'invalidRequest' && mapHttpStatus(401).kind === 'authentication' &&
+      mapHttpStatus(413).kind === 'invalidRequest' && mapHttpStatus(413).code === 'http_413',
+    'HTTP client failures, including oversized image requests, must retain only safe actionable categories.'
+  );
+  assertCondition(mapHttpStatus(418).kind === 'unknown', 'Unclassified HTTP statuses must not be falsely presented as local connectivity failures.');
   assertCondition(mapStreamFailure(new FixtureCodedError(2300028)).kind === 'timeout', 'NetworkKit timeout codes must map to timeout.');
   assertCondition(mapStreamFailure(new FixtureCodedError(2300094)).kind === 'authentication', 'NetworkKit authentication codes must map to authentication.');
   assertCondition(mapStreamFailure(new FixtureCodedError(2300007)).kind === 'networkUnavailable', 'NetworkKit connectivity codes must map to a recoverable network failure.');
+  assertCondition(mapStreamFailure(new FixturePlainNumericCode(2300052)).code === 'server_no_response', 'A server that returns no headers or data must retain its own safe diagnostic category.');
+  assertCondition(
+    mapStreamFailure(new FixturePlainNumericCode(2300063)).kind === 'invalidRequest' &&
+      mapStreamFailure(new FixturePlainStringCode('2300063')).code === 'request_body_too_large',
+    'Plain BusinessError objects and numeric-string codes must preserve the native maximum-size category.'
+  );
+  assertCondition(mapStreamFailure(new Error('fixture unknown')).kind === 'unknown', 'Unknown request-start failures must not be mislabeled as network outages.');
 }
 
 function assertExactToolFields(body: ResponsesRequestDto): void {
@@ -473,6 +537,22 @@ class FixtureCodedError extends Error {
   }
 }
 
+class FixturePlainNumericCode {
+  readonly code: number;
+
+  constructor(code: number) {
+    this.code = code;
+  }
+}
+
+class FixturePlainStringCode {
+  readonly code: string;
+
+  constructor(code: string) {
+    this.code = code;
+  }
+}
+
 function assertCondition(condition: boolean, message: string): void {
   if (!condition) {
     throw new Error(message);
@@ -491,5 +571,6 @@ export const STREAMING_CONTRACT_CASES: Array<StreamingContractCase> = [
   { name: 'frames every UTF-8 chunk partition plus SSE line boundaries', verify: verifyUtf8SseAllBytePartitionsAndFramingEdges },
   { name: 'decodes lifecycle, reasoning, usage, web sources, citations, and malformed payloads safely', verify: verifyResponsesDecoderLifecycleReasoningUsageSourcesAndSafety },
   { name: 'orders streaming transport listeners, status, cancellation, and close handling', verify: verifyStreamTransportOrderingStatusCancellationAndCloseRules },
+  { name: 'handles a realistic pre-status SSE burst and final-text completion', verify: verifyStreamTransportHandlesPreStatusBurstsAndFinalTextCompletion },
   { name: 'maps HTTP and NetworkKit failures without provider bodies', verify: verifySafeHttpAndNetworkErrorMapping }
 ];

@@ -11,7 +11,9 @@ struct Index {
   @StorageLink('tangbao.system.isDark') systemIsDark: boolean = false;
   @StorageLink('tangbao.system.fontScale') systemFontScale: number = 1;
   @StorageLink('tangbao.bootstrap.phase') bootstrapPhase: BootstrapPhase = 'bootstrapping';
-  @State currentRoute: AppRoute = 'onboarding';
+  // A ready bootstrap must open chat. The needsOnboarding branch renders the
+  // onboarding page independently, so first-run behavior remains unchanged.
+  @State currentRoute: AppRoute = 'chat';
   @State reducedMotion: boolean = false;
 
   private palette(): TangbaoPalette {

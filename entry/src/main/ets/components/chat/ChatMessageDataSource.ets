@@ -35,6 +35,16 @@ export class ChatMessageDataSource implements IDataSource {
     return message.id;
   }
 
+  /**
+   * LazyForEach keeps a child component when its generated key is unchanged.
+   * The Markdown renderer does not reliably refresh from an updated @Prop on
+   * API 24, so the active assistant row needs a presentation revision key.
+   * Message identity remains `id`; only that row's component is rebuilt.
+   */
+  renderKey(message: ChatMessage): string {
+    return message.id + ':' + message.status + ':' + message.updatedAt.toString() + ':' + message.text.length.toString();
+  }
+
   snapshot(): Array<ChatMessage> {
     return this.messages.slice();
   }

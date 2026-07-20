@@ -90,8 +90,8 @@ export class ApplicationContainer {
     const terraConfigured = await this.vault.has('terra');
     const solConfigured = await this.vault.has('sol');
     return {
-      // Do not rely on an onboarding/configured boolean: a valid persisted
-      // HTTPS root plus both fixed Asset aliases is the only Ready condition.
+      // A valid persisted HTTPS root plus both fixed Asset Store aliases is
+      // the only Ready condition. The key bytes never enter bootstrap state.
       onboardingRequired: !bootstrapSettings.hasStrictBaseUrl || !terraConfigured || !solConfigured,
       baseUrl: settings.baseUrl,
       lastModelKind: settings.lastModelKind,
