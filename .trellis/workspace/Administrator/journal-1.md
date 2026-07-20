@@ -14,3 +14,36 @@
 - 新增 `research/handoff-known-issues-2026-07-20.md`，记录模拟器优先回归顺序、UI 测试缺口、
   NetworkKit 对照实验和错误映射遗留项。
 - 公开远程不提交 API Key 或本机签名材料；正式代码继续使用 Asset Store 持久化模型凭据。
+
+
+## Session 1: Stabilize streaming chat experience
+
+**Date**: 2026-07-21
+**Task**: Stabilize streaming chat experience
+**Branch**: `main`
+
+### Summary
+
+Enabled true incremental SSE rendering, compacted the chat UI, eliminated streaming layout jumps, updated contracts/specs, and verified the app on emulator.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `8428ec4` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
