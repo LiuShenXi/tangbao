@@ -47,3 +47,36 @@ Enabled true incremental SSE rendering, compacted the chat UI, eliminated stream
 ### Next Steps
 
 - None - task complete
+
+
+## Session 2: Allow single verified model chat
+
+**Date**: 2026-07-21
+**Task**: Allow single verified model chat
+**Branch**: `main`
+
+### Summary
+
+Changed Tangbao onboarding, bootstrap, runtime projection, and chat menu so one verified Terra or Sol credential enables chat while unconfigured models remain hidden. Added contract coverage, rebuilt, and installed the HAP on the API 24 emulator.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `d259db7` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
