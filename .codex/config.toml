@@ -10,9 +10,8 @@
 project_doc_fallback_filenames = ["AGENTS.md"]
 
 # Project orchestration default: the root session acts as architecture lead
-# and acceptance owner. Reasoning effort, provider, and auth come only from
-# the user profile, so this project does not force an effort override.
-model = "gpt-5.6-sol"
+# and acceptance owner. Model, reasoning effort, provider, and auth come from
+# the user profile, so this project does not force an override.
 
 [agents]
 max_threads = 3
