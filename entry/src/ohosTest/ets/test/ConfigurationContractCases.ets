@@ -146,7 +146,7 @@ export async function verifyProbeSanitizesWrongUrlAuthAndTimeout(): Promise<void
   assertCondition(timeout.status === 'failed' && timeout.category === 'timeout', 'Timeouts must stay sanitized at the UI-state boundary.');
 }
 
-export async function verifyOnboardingRequiresBothCurrentTestsAndClearsDrafts(): Promise<void> {
+export async function verifyOnboardingAcceptsOneCurrentTestAndClearsDrafts(): Promise<void> {
   const events: Array<string> = [];
   const preferences = new AppSettingsRepository(new FakePreferenceStore(events));
   const vault = new FakeVault(events);
@@ -157,17 +157,26 @@ export async function verifyOnboardingRequiresBothCurrentTestsAndClearsDrafts():
   const token = service.registerSensitiveDraftClearer(() => { cleared += 1; });
 
   await service.test(testInput('terra', 10));
-  await expectConfigurationFailure(service.completeOnboarding(onboardingInput(10, 20)), 'Only one successful test must not unlock onboarding.');
-  await service.test(testInput('sol', 20));
-  await service.completeOnboarding(onboardingInput(10, 20));
-  assertCondition(await vault.has('terra') && await vault.has('sol'), 'Both fixed aliases must be written after both tests succeed.');
+  await service.completeOnboarding({ baseUrl: 'https://example.com/v1', terraKey: 'fixture-terra', solKey: '', terraRevision: 10 });
+  assertCondition(await vault.has('terra') && !await vault.has('sol'), 'Terra-only onboarding must write only the verified Terra alias.');
   assertCondition(cleared === 1, 'Completing onboarding must clear visible credential drafts.');
   service.unregisterSensitiveDraftClearer(token);
 
+  const solEvents: Array<string> = [];
+  const solVault = new FakeVault(solEvents);
+  const solService = new ConfigurationService(
+    new AppSettingsRepository(new FakePreferenceStore(solEvents)), solVault, new FakeProbe(), new FakeChatRepository()
+  );
+  await solService.test(testInput('sol', 20));
+  await solService.completeOnboarding({ baseUrl: 'https://example.com/v1', terraKey: '', solKey: 'fixture-sol', solRevision: 20 });
+  assertCondition(!await solVault.has('terra') && await solVault.has('sol'), 'Sol-only onboarding must write only the verified Sol alias.');
+
   await service.test(testInput('terra', 30));
-  await service.test(testInput('sol', 40));
   service.invalidateTests();
-  await expectConfigurationFailure(service.completeOnboarding(onboardingInput(30, 40)), 'Editing a field must invalidate old connection tests.');
+  await expectConfigurationFailure(
+    service.completeOnboarding({ baseUrl: 'https://example.com/v1', terraKey: 'fixture-terra', solKey: '', terraRevision: 30 }),
+    'Editing a candidate field must invalidate its prior connection test.'
+  );
 
   // Editing one model must not silently invalidate the still-current test for
   // the other one. The UI preserves that status, so the service must preserve
@@ -179,7 +188,7 @@ export async function verifyOnboardingRequiresBothCurrentTestsAndClearsDrafts():
   await service.completeOnboarding(onboardingInput(51, 60));
 }
 
-export async function verifyOneKeyOnlyAndProbeFailureRemainRecoverable(): Promise<void> {
+export async function verifyEmptyCandidateAndProbeFailureRemainRecoverable(): Promise<void> {
   const events: Array<string> = [];
   const service = new ConfigurationService(
     new AppSettingsRepository(new FakePreferenceStore(events)),
@@ -187,10 +196,9 @@ export async function verifyOneKeyOnlyAndProbeFailureRemainRecoverable(): Promis
     new FakeProbe(),
     new FakeChatRepository()
   );
-  await service.test(testInput('terra', 1));
   await expectConfigurationFailure(
-    service.completeOnboarding({ baseUrl: 'https://example.com/v1', terraKey: 'fixture-terra', solKey: '', terraRevision: 1, solRevision: 1 }),
-    'One credential alone must never complete onboarding.'
+    service.completeOnboarding({ baseUrl: 'https://example.com/v1', terraKey: '', solKey: '' }),
+    'No credential candidate must never complete onboarding.'
   );
 
   const failingProbe = new FakeProbe();
@@ -218,6 +226,23 @@ export async function verifySettingsSaveOrderAndRollbackSurface(): Promise<void>
   assertCondition(saveEvents[0] === 'preference:service_base_url' && saveEvents.indexOf('vault:set:terra') < 0, 'Metadata must fail before any replacement credential is written.');
 }
 
+export async function verifySettingsDoesNotRequireAnUnconfiguredModel(): Promise<void> {
+  const events: Array<string> = [];
+  const vault = new FakeVault(events);
+  await vault.set('terra', 'stored-terra');
+  const service = new ConfigurationService(
+    new AppSettingsRepository(new FakePreferenceStore(events)), vault, new FakeProbe(), new FakeChatRepository()
+  );
+  await service.test(testInput('terra', 1, 'https://new.example.com/v1'));
+  const input = settingsInput(1, 1);
+  input.baseUrl = 'https://new.example.com/v1';
+  input.terraKey = undefined;
+  input.solKey = undefined;
+  input.solRevision = undefined;
+  await service.saveSettings(input);
+  assertCondition(await vault.has('terra') && !await vault.has('sol'), 'Updating one configured model must not require or create the unconfigured model.');
+}
+
 export async function verifyClearChatsAndResetAllStayDistinctAndNeverRedisplaySecrets(): Promise<void> {
   const events: Array<string> = [];
   const store = new FakePreferenceStore(events);
@@ -234,6 +259,21 @@ export async function verifyClearChatsAndResetAllStayDistinctAndNeverRedisplaySe
   await service.resetAll();
   assertCondition(!await vault.has('terra') && !await vault.has('sol'), 'Reset must remove both fixed aliases.');
   assertCondition(chats.clearCount === 2 && events.indexOf('preference:clear') >= 0, 'Reset must separately clear chats and non-secret preferences.');
+}
+
+export async function verifyClearingOneCredentialKeepsOnboardingComplete(): Promise<void> {
+  const events: Array<string> = [];
+  const store = new FakePreferenceStore(events);
+  const vault = new FakeVault(events);
+  await vault.set('terra', 'stored-terra');
+  await vault.set('sol', 'stored-sol');
+  const preferences = new AppSettingsRepository(store);
+  const service = new ConfigurationService(preferences, vault, new FakeProbe(), new FakeChatRepository());
+  await service.clearModelCredential('sol');
+  assertCondition(await vault.has('terra') && !await vault.has('sol'), 'Clearing one alias must preserve the other alias.');
+  assertCondition((await preferences.load()).onboardingComplete, 'One remaining alias must keep the onboarding marker complete.');
+  await service.clearModelCredential('terra');
+  assertCondition(!(await preferences.load()).onboardingComplete, 'Clearing the last alias must clear the onboarding marker.');
 }
 
 function testInput(model: ModelKind, revision: number, baseUrl: string = 'https://example.com/v1'): ConnectionTestInput {
@@ -296,8 +336,10 @@ export interface ConfigurationContractCase {
 
 export const CONFIGURATION_CONTRACT_CASES: Array<ConfigurationContractCase> = [
   { name: 'sanitizes wrong URL, authentication, and timeout connection probes', verify: verifyProbeSanitizesWrongUrlAuthAndTimeout },
-  { name: 'requires two current onboarding tests and clears interrupted drafts', verify: verifyOnboardingRequiresBothCurrentTestsAndClearsDrafts },
-  { name: 'keeps one-key and failed-probe onboarding recoverable', verify: verifyOneKeyOnlyAndProbeFailureRemainRecoverable },
+  { name: 'accepts either current onboarding candidate and clears interrupted drafts', verify: verifyOnboardingAcceptsOneCurrentTestAndClearsDrafts },
+  { name: 'keeps empty-candidate and failed-probe onboarding recoverable', verify: verifyEmptyCandidateAndProbeFailureRemainRecoverable },
   { name: 'orders settings writes and exposes rollback failures', verify: verifySettingsSaveOrderAndRollbackSurface },
-  { name: 'keeps clear chats distinct from reset and never re-displays secrets', verify: verifyClearChatsAndResetAllStayDistinctAndNeverRedisplaySecrets }
+  { name: 'saves one configured model without requiring the other', verify: verifySettingsDoesNotRequireAnUnconfiguredModel },
+  { name: 'keeps clear chats distinct from reset and never re-displays secrets', verify: verifyClearChatsAndResetAllStayDistinctAndNeverRedisplaySecrets },
+  { name: 'keeps onboarding complete until the final credential is cleared', verify: verifyClearingOneCredentialKeepsOnboardingComplete }
 ];

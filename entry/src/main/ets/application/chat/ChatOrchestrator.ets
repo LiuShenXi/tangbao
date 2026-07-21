@@ -51,6 +51,8 @@ export interface ChatViewState {
   /** Typed source records projected by message id for both live and reopened replies. */
   messageSources: Array<SearchSource>;
   selection?: ModelSelection;
+  /** Safe projection of models with a stored credential; never contains a key. */
+  availableModelKinds: Array<ModelKind>;
   /** True when older completed turns were deliberately omitted from this request. */
   contextTruncated: boolean;
 }
@@ -244,9 +246,12 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         return false;
       }
       const settings = await this.settings.load();
-      const selection = selectionFor(settings, loaded.modelKind, undefined);
+      const selection = fallbackSelectionFor(settings, loaded.modelKind, undefined);
       if (selection === undefined) {
         return false;
+      }
+      if (selection.profile.kind !== settings.lastModelKind) {
+        await this.settings.saveSelection(selection);
       }
       const messages = await this.repository.listMessages(sessionId);
       const attachments = await this.loadMessageAttachments(messages);
@@ -258,6 +263,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         messageAttachments: attachments,
         messageSources: await this.repository.listSearchSources(messageIds(messages)),
         selection: selection,
+        availableModelKinds: modelKindsFor(settings),
         contextTruncated: false
       };
       this.publish(true);
@@ -271,7 +277,10 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         return;
       }
       const settings = await this.settings.load();
-      const selection = selectionFor(settings, settings.lastModelKind, undefined);
+      const selection = fallbackSelectionFor(settings, settings.lastModelKind, undefined);
+      if (selection !== undefined && selection.profile.kind !== settings.lastModelKind) {
+        await this.settings.saveSelection(selection);
+      }
       await this.discardComposerDraft();
       this.state = {
         messages: [],
@@ -279,6 +288,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         messageAttachments: [],
         messageSources: [],
         selection: selection,
+        availableModelKinds: modelKindsFor(settings),
         contextTruncated: false
       };
       this.publish(true);
@@ -323,6 +333,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
           messageAttachments: this.state.messageAttachments.slice(),
           messageSources: this.state.messageSources.slice(),
           selection: this.state.selection,
+          availableModelKinds: this.state.availableModelKinds.slice(),
           contextTruncated: this.state.contextTruncated
         };
         this.publish(true);
@@ -348,6 +359,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         messageAttachments: this.state.messageAttachments.slice(),
         messageSources: this.state.messageSources.slice(),
         selection: selection,
+        availableModelKinds: modelKindsFor(settings),
         contextTruncated: this.state.contextTruncated
       };
       this.publish(true);
@@ -374,7 +386,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         const requestedKind = input.modelKind === undefined
           ? (this.state.selection === undefined ? (existing === undefined ? settings.lastModelKind : existing.modelKind) : this.state.selection.profile.kind)
           : input.modelKind;
-        const selection = selectionFor(settings, requestedKind, input.effort === undefined ? this.state.selection?.effort : input.effort);
+        const selection = fallbackSelectionFor(settings, requestedKind, input.effort === undefined ? this.state.selection?.effort : input.effort);
         if (selection === undefined) {
           this.failPreNetwork(new ConfigurationFailure('invalid_draft'));
           return false;
@@ -421,6 +433,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
           messageAttachments: persistedAttachments.concat(attachments),
           messageSources: this.state.messageSources.slice(),
           selection: selection,
+          availableModelKinds: modelKindsFor(settings),
           contextTruncated: history.length < persistedMessages.length
         };
         this.publish(true);
@@ -457,7 +470,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         return false;
       }
       const settings = await this.settings.load();
-      const selection = selectionFor(
+      const selection = fallbackSelectionFor(
         settings,
         selectionInput === undefined ? (this.state.selection?.profile.kind ?? this.state.session.modelKind) : selectionInput.modelKind,
         selectionInput === undefined ? this.state.selection?.effort : selectionInput.effort
@@ -493,6 +506,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         messageAttachments: this.state.messageAttachments.slice(),
         messageSources: withoutSourcesForMessage(this.state.messageSources, assistant.id),
         selection: selection,
+        availableModelKinds: modelKindsFor(settings),
         contextTruncated: history.length < excludingTurn(this.state.messages, previousUser.id, previousAssistant.id).length
       };
       this.publish(true);
@@ -552,6 +566,28 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         appError('interrupted', 'The response was interrupted when the app left the foreground.', true, 'background'),
         false
       );
+    });
+  }
+
+  async refreshConfiguration(): Promise<void> {
+    await this.enqueueCommand(async (): Promise<void> => {
+      const settings = await this.settings.load();
+      const preferredKind = this.state.selection?.profile.kind ?? settings.lastModelKind;
+      const selection = fallbackSelectionFor(settings, preferredKind, this.state.selection?.effort);
+      if (selection !== undefined && selection.profile.kind !== settings.lastModelKind) {
+        await this.settings.saveSelection(selection);
+      }
+      this.state = {
+        session: this.state.session,
+        messages: this.state.messages.slice(),
+        request: this.state.request,
+        messageAttachments: this.state.messageAttachments.slice(),
+        messageSources: this.state.messageSources.slice(),
+        selection: selection,
+        availableModelKinds: modelKindsFor(settings),
+        contextTruncated: this.state.contextTruncated
+      };
+      this.publish(true);
     });
   }
 
@@ -671,6 +707,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       messageAttachments: this.state.messageAttachments.slice(),
       messageSources: this.state.messageSources.slice(),
       selection: this.state.selection,
+      availableModelKinds: this.state.availableModelKinds.slice(),
       contextTruncated: this.state.contextTruncated
     };
     this.publish(false);
@@ -693,6 +730,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       messageAttachments: this.state.messageAttachments.slice(),
       messageSources: this.state.messageSources.slice(),
       selection: this.state.selection,
+      availableModelKinds: this.state.availableModelKinds.slice(),
       contextTruncated: this.state.contextTruncated
     };
     this.publish(true);
@@ -841,6 +879,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         messageAttachments: this.state.messageAttachments.slice(),
         messageSources: this.state.messageSources.slice(),
         selection: this.state.selection,
+        availableModelKinds: this.state.availableModelKinds.slice(),
         contextTruncated: this.state.contextTruncated
       };
     } catch (_) {
@@ -862,6 +901,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         messageAttachments: this.state.messageAttachments.slice(),
         messageSources: this.state.messageSources.slice(),
         selection: this.state.selection,
+        availableModelKinds: this.state.availableModelKinds.slice(),
         contextTruncated: this.state.contextTruncated
       };
     } finally {
@@ -895,6 +935,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       messageAttachments: this.state.messageAttachments.slice(),
       messageSources: this.state.messageSources.slice(),
       selection: this.state.selection,
+      availableModelKinds: this.state.availableModelKinds.slice(),
       contextTruncated: this.state.contextTruncated
     };
     this.publish(false);
@@ -944,6 +985,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       messageAttachments: this.state.messageAttachments.slice(),
       messageSources: this.state.messageSources.slice(),
       selection: this.state.selection,
+      availableModelKinds: this.state.availableModelKinds.slice(),
       contextTruncated: this.state.contextTruncated
     };
   }
@@ -1022,6 +1064,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       messageAttachments: this.state.messageAttachments.slice(),
       messageSources: sourcesForMessageReplacement(this.state.messageSources, messageId, sources),
       selection: this.state.selection,
+      availableModelKinds: this.state.availableModelKinds.slice(),
       contextTruncated: this.state.contextTruncated
     };
     this.publish(false);
@@ -1043,7 +1086,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
 }
 
 function emptyViewState(): ChatViewState {
-  return { messages: [], request: initialRequestState(), messageAttachments: [], messageSources: [], contextTruncated: false };
+  return { messages: [], request: initialRequestState(), messageAttachments: [], messageSources: [], availableModelKinds: [], contextTruncated: false };
 }
 
 function preNetworkError(error: Object): AppError {
@@ -1062,6 +1105,23 @@ function preNetworkError(error: Object): AppError {
 function selectionFor(settings: ChatRuntimeSettings, kind: ModelKind, effort: ReasoningEffort | undefined): ModelSelection | undefined {
   const selectedEffort = effort === undefined ? (kind === 'terra' ? settings.terraEffort : settings.solEffort) : effort;
   return resolveModelSelection(settings.profiles, kind, selectedEffort);
+}
+
+/** Uses the first configured profile only when a persisted selection no longer exists. */
+function fallbackSelectionFor(settings: ChatRuntimeSettings, kind: ModelKind, effort: ReasoningEffort | undefined): ModelSelection | undefined {
+  const selected = selectionFor(settings, kind, effort);
+  if (selected !== undefined || settings.profiles.length === 0) {
+    return selected;
+  }
+  return selectionFor(settings, settings.profiles[0].kind, effort);
+}
+
+function modelKindsFor(settings: ChatRuntimeSettings): Array<ModelKind> {
+  const kinds: Array<ModelKind> = [];
+  for (let index = 0; index < settings.profiles.length; index += 1) {
+    kinds.push(settings.profiles[index].kind);
+  }
+  return kinds;
 }
 
 function newSession(id: string, text: string, modelKind: ModelKind, now: number): ChatSession {

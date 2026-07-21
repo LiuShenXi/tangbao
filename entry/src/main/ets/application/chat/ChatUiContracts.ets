@@ -1,6 +1,6 @@
 import { Attachment, ChatMessage, ChatSession, SearchSource } from '../../domain/chat/ChatEntities';
 import { AppError } from '../../domain/common/AppError';
-import { ReasoningEffort } from '../../domain/model/ModelProfile';
+import { ModelKind, ReasoningEffort } from '../../domain/model/ModelProfile';
 import { RequestPhase } from '../../domain/request/RequestState';
 import { normalizeOpenableUrl } from '../../domain/url/UrlPolicy';
 
@@ -196,6 +196,11 @@ export function effortLabel(effort: ReasoningEffort): string {
 
 export function displayModel(kind: 'terra' | 'sol' | undefined): string {
   return kind === 'sol' ? 'Sol · 强力' : 'Terra · 日常';
+}
+
+/** The popup receives only this safe configured-model projection from the runtime. */
+export function modelIsAvailable(availableKinds: Array<ModelKind>, kind: ModelKind): boolean {
+  return availableKinds.indexOf(kind) >= 0;
 }
 
 /** A single toolbar label keeps the next-request model and effort visible together. */

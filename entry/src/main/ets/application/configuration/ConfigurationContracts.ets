@@ -42,10 +42,11 @@ export interface SafeConfigurationSnapshot {
 
 export interface OnboardingCommitInput {
   baseUrl: string;
-  terraKey: string;
-  solKey: string;
-  terraRevision: number;
-  solRevision: number;
+  /** Each model is an independent optional onboarding candidate. */
+  terraKey?: string;
+  solKey?: string;
+  terraRevision?: number;
+  solRevision?: number;
 }
 
 export interface SettingsCommitInput {
@@ -90,7 +91,7 @@ export function safeProbeMessage(category: ConnectionFailureCategory): string {
 
 function messageForConfigurationFailure(code: 'not_tested' | 'save_failed' | 'invalid_draft' | 'service_unavailable'): string {
   if (code === 'not_tested') {
-    return '请先测试并通过当前的两个模型连接。';
+    return '请先测试并通过至少一个已填写模型的当前连接。';
   }
   if (code === 'invalid_draft') {
     return '请检查服务地址、模型信息和密钥输入。';

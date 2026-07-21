@@ -13,6 +13,7 @@ import {
   displayModel,
   effortLabel,
   generationStatus,
+  modelIsAvailable,
   modelEffortLabel,
   searchFallbackNotice,
   sourcesForMessage,
@@ -43,6 +44,7 @@ function emptyChatViewState(): ChatViewState {
     request: { phase: 'idle', text: '', sources: [] },
     messageAttachments: [],
     messageSources: [],
+    availableModelKinds: [],
     contextTruncated: false
   };
 }
@@ -59,6 +61,7 @@ export struct ChatPage {
   @State sessions: Array<ChatSession> = [];
   @State currentSessionId: string = '';
   @State selectedModel: ModelKind = 'terra';
+  @State availableModelKinds: Array<ModelKind> = [];
   @State selectedEffort: ReasoningEffort = 'medium';
   @State requestPhase: RequestPhase = 'idle';
   @State contextTruncated: boolean = false;
@@ -324,6 +327,7 @@ export struct ChatPage {
     this.viewState = next;
     this.currentSessionId = next.session?.id ?? '';
     this.selectedModel = next.selection?.profile.kind ?? this.selectedModel;
+    this.availableModelKinds = next.availableModelKinds;
     this.selectedEffort = next.selection?.effort ?? this.selectedEffort;
     this.requestPhase = next.request.phase;
     this.contextTruncated = next.contextTruncated;
@@ -682,7 +686,8 @@ export struct ChatPage {
         .padding({ left: TangbaoTokens.space.sm, top: TangbaoTokens.space.xs })
         .accessibilityText('选择模型')
 
-      Button() {
+      if (modelIsAvailable(this.availableModelKinds, 'terra')) {
+        Button() {
         Row({ space: TangbaoTokens.space.sm }) {
           this.modelSelectionMark('terra')
           Text(displayModel('terra'))
@@ -697,16 +702,18 @@ export struct ChatPage {
         .backgroundColor(this.selectedModel === 'terra' ? this.palette.primarySoft : Color.Transparent)
         .borderRadius(9)
         .alignItems(VerticalAlign.Center)
-      }
+        }
         .width('100%')
         .height(TangbaoTokens.control.minimumTouchTarget)
         .padding(0)
         .backgroundColor(Color.Transparent)
         .borderRadius(9)
         .accessibilityText(displayModel('terra'))
-        .onClick((): void => { this.runPageAction(this.chooseModelFromPopup('terra')); })
+          .onClick((): void => { this.runPageAction(this.chooseModelFromPopup('terra')); })
+      }
 
-      Button() {
+      if (modelIsAvailable(this.availableModelKinds, 'sol')) {
+        Button() {
         Row({ space: TangbaoTokens.space.sm }) {
           this.modelSelectionMark('sol')
           Text(displayModel('sol'))
@@ -721,14 +728,15 @@ export struct ChatPage {
         .backgroundColor(this.selectedModel === 'sol' ? this.palette.primarySoft : Color.Transparent)
         .borderRadius(9)
         .alignItems(VerticalAlign.Center)
-      }
+        }
         .width('100%')
         .height(TangbaoTokens.control.minimumTouchTarget)
         .padding(0)
         .backgroundColor(Color.Transparent)
         .borderRadius(9)
         .accessibilityText(displayModel('sol'))
-        .onClick((): void => { this.runPageAction(this.chooseModelFromPopup('sol')); })
+          .onClick((): void => { this.runPageAction(this.chooseModelFromPopup('sol')); })
+      }
 
       Row()
         .width('100%')

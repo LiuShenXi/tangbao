@@ -63,7 +63,7 @@ export class ApplicationContainer {
     this.chatOrchestrator = new ChatOrchestrator(
       this.chatRepository,
       new ResponsesNetworkAdapter(new ResponsesStreamTransport(this.vault, new NetworkKitStreamingGateway())),
-      new PreferencesChatRuntimeSettings(this.preferences),
+      new PreferencesChatRuntimeSettings(this.preferences, this.vault),
       new DraftCheckpointController(this.chatRepository),
       { draft: attachmentDraft, imageEncoder: new AttachmentDataUrlEncoder(context) }
     );
@@ -90,9 +90,9 @@ export class ApplicationContainer {
     const terraConfigured = await this.vault.has('terra');
     const solConfigured = await this.vault.has('sol');
     return {
-      // A valid persisted HTTPS root plus both fixed Asset Store aliases is
+      // A valid persisted HTTPS root plus at least one fixed Asset Store alias is
       // the only Ready condition. The key bytes never enter bootstrap state.
-      onboardingRequired: !bootstrapSettings.hasStrictBaseUrl || !terraConfigured || !solConfigured,
+      onboardingRequired: !bootstrapSettings.hasStrictBaseUrl || (!terraConfigured && !solConfigured),
       baseUrl: settings.baseUrl,
       lastModelKind: settings.lastModelKind,
       terraEffort: settings.terraEffort,

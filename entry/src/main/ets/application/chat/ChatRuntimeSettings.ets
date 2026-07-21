@@ -1,4 +1,4 @@
-import { ChatRuntimeSettings, ChatRuntimeSettingsPort } from '../../domain/ports/ChatPorts';
+import { ApiKeyVaultPort, ChatRuntimeSettings, ChatRuntimeSettingsPort } from '../../domain/ports/ChatPorts';
 import {
   ModelKind,
   ModelProfile,
@@ -11,20 +11,22 @@ import { AppSettings, AppSettingsRepository, SavedModelDetails } from '../../inf
 /**
  * The application projection keeps provider identity structural: editable
  * model text comes from Preferences while aliases and capabilities stay fixed
- * in the bundled profiles. No vault is accepted or consulted here.
+ * in the bundled profiles. The vault is queried only with has(), never read.
  */
 export class PreferencesChatRuntimeSettings implements ChatRuntimeSettingsPort {
   private readonly preferences: AppSettingsRepository;
+  private readonly vault: ApiKeyVaultPort;
 
-  constructor(preferences: AppSettingsRepository) {
+  constructor(preferences: AppSettingsRepository, vault: ApiKeyVaultPort) {
     this.preferences = preferences;
+    this.vault = vault;
   }
 
   async load(): Promise<ChatRuntimeSettings> {
     const settings = await this.preferences.load();
     return {
       baseUrl: settings.baseUrl,
-      profiles: [profileFrom(TERRA_MODEL_PROFILE, settings.terra), profileFrom(SOL_MODEL_PROFILE, settings.sol)],
+      profiles: await this.configuredProfiles(settings),
       lastModelKind: settings.lastModelKind,
       terraEffort: settings.terraEffort,
       solEffort: settings.solEffort
@@ -34,6 +36,17 @@ export class PreferencesChatRuntimeSettings implements ChatRuntimeSettingsPort {
   async saveSelection(selection: ModelSelection): Promise<void> {
     await this.preferences.saveLastModel(selection.profile.kind);
     await this.preferences.saveEffort(selection.profile.kind, selection.effort);
+  }
+
+  private async configuredProfiles(settings: AppSettings): Promise<Array<ModelProfile>> {
+    const profiles: Array<ModelProfile> = [];
+    if (await this.vault.has('terra')) {
+      profiles.push(profileFrom(TERRA_MODEL_PROFILE, settings.terra));
+    }
+    if (await this.vault.has('sol')) {
+      profiles.push(profileFrom(SOL_MODEL_PROFILE, settings.sol));
+    }
+    return profiles;
   }
 }
 

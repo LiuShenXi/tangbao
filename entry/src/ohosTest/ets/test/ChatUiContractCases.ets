@@ -13,6 +13,7 @@ import {
   generationStatus,
   matchingSessions,
   markdownRenderPlan,
+  modelIsAvailable,
   modelEffortLabel,
   safeLinkForOpen,
   searchFallbackNotice,
@@ -66,6 +67,10 @@ export function verifyG1ModelEffortLabelsAndAccessibleStatuses(): void {
   assertCondition(
     modelEffortLabel('terra', 'medium') === 'Terra · 日常 · 标准' && modelEffortLabel('sol', 'xhigh') === 'Sol · 强力 · 最高',
     'The compact toolbar selector must expose both the selected model and its reasoning effort without a raw model ID.'
+  );
+  assertCondition(
+    modelIsAvailable(['terra'], 'terra') && !modelIsAvailable(['terra'], 'sol') && modelIsAvailable(['terra', 'sol'], 'sol'),
+    'The chat menu must render only kinds projected as configured by the runtime.'
   );
   assertCondition(
     generationStatus('preparing') === '准备中' && generationStatus('thinking') === '正在思考' &&

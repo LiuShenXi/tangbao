@@ -37,7 +37,7 @@ export struct SearchSources {
 ### 3. Contracts
 
 - There is one active chat lifecycle per `ChatOrchestrator`. `ChatPage` derives generating state from `preparing`, `thinking`, `searching`, or `streaming`; while generating it sends `stop()` and disables draft/session mutation.
-- The top toolbar owns one combined model/effort selector whose compact label is produced by `modelEffortLabel()`. Its popup exposes the two model choices and three approved effort choices with 48vp targets. The transcript body does not repeat the current session title/time; session naming remains a drawer concern.
+- The top toolbar owns one combined model/effort selector whose compact label is produced by `modelEffortLabel()`. Its popup exposes only model kinds from `ChatViewState.availableModelKinds` and three approved effort choices with 48vp targets; unconfigured models are hidden rather than disabled. The transcript body does not repeat the current session title/time; session naming remains a drawer concern.
 - `applyViewState` is the only subscription path. It syncs `ChatMessageDataSource`, selection, request phase, typed message sources, and context-truncation notice from one `ChatViewState` snapshot.
 - The composer accepts non-empty trimmed text or a draft with `0..4` normalized images. Gallery/camera cancellation is silent; a fifth image and invalid image have fixed local feedback.
 - With no attachment or inline error, the composer is one compact 48vp interaction row inside a 64vp minimum surface. Attachment count/preview and errors expand it only when present; compacting chrome must not shrink the attachment/send/stop touch targets.

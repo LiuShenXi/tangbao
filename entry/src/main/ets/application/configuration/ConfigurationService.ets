@@ -100,22 +100,36 @@ export class ConfigurationService implements ConfigurationPageService {
   }
 
   async completeOnboarding(input: OnboardingCommitInput): Promise<void> {
-    if (input.terraKey.trim().length === 0 || input.solKey.trim().length === 0) {
+    const terraCandidate = hasText(input.terraKey);
+    const solCandidate = hasText(input.solKey);
+    if (!terraCandidate && !solCandidate) {
       throw new ConfigurationFailure('invalid_draft');
     }
-    this.requireVerified('terra', input.terraRevision);
-    this.requireVerified('sol', input.solRevision);
+    if (terraCandidate) {
+      this.requireVerified('terra', input.terraRevision);
+    }
+    if (solCandidate) {
+      this.requireVerified('sol', input.solRevision);
+    }
+    const defaultModel: ModelKind = terraCandidate ? 'terra' : 'sol';
     try {
       // The onboarding marker is deliberately the final preference write. If a
       // preceding secure-store or metadata write fails, the next boot remains
       // in onboarding because the marker and/or an alias is absent.
-      await this.vault.set('terra', input.terraKey);
-      await this.vault.set('sol', input.solKey);
+      if (terraCandidate) {
+        await this.vault.set('terra', input.terraKey!);
+      }
+      if (solCandidate) {
+        await this.vault.set('sol', input.solKey!);
+      }
       await this.preferences.saveBaseUrl(input.baseUrl);
-      await this.preferences.saveLastModel('terra');
+      await this.preferences.saveLastModel(defaultModel);
       await this.preferences.saveEffort('terra', 'medium');
       await this.preferences.saveEffort('sol', 'medium');
       await this.preferences.saveOnboardingComplete(true);
+      if (this.chatRuntime !== undefined) {
+        await this.chatRuntime.refreshConfiguration();
+      }
       this.clearSensitiveDrafts();
       this.invalidateTests();
     } catch (error) {
@@ -133,10 +147,12 @@ export class ConfigurationService implements ConfigurationPageService {
     const current = await this.preferences.load();
     const terraChanged = hasConnectionChange(current, 'terra', input);
     const solChanged = hasConnectionChange(current, 'sol', input);
-    if (terraChanged) {
+    const terraCandidate = hasText(input.terraKey) || await this.vault.has('terra');
+    const solCandidate = hasText(input.solKey) || await this.vault.has('sol');
+    if (terraChanged && terraCandidate) {
       this.requireVerified('terra', input.terraRevision);
     }
-    if (solChanged) {
+    if (solChanged && solCandidate) {
       this.requireVerified('sol', input.solRevision);
     }
     try {
@@ -151,7 +167,10 @@ export class ConfigurationService implements ConfigurationPageService {
       if (hasText(input.solKey)) {
         await this.vault.set('sol', input.solKey!);
       }
-      await this.preferences.saveOnboardingComplete(await this.vault.has('terra') && await this.vault.has('sol'));
+      await this.preferences.saveOnboardingComplete(await this.hasAnyCredential());
+      if (this.chatRuntime !== undefined) {
+        await this.chatRuntime.refreshConfiguration();
+      }
       this.clearSensitiveDrafts();
       this.invalidateTests();
     } catch (error) {
@@ -165,7 +184,10 @@ export class ConfigurationService implements ConfigurationPageService {
   async clearModelCredential(model: ModelKind): Promise<void> {
     try {
       await this.vault.remove(model);
-      await this.preferences.saveOnboardingComplete(false);
+      await this.preferences.saveOnboardingComplete(await this.hasAnyCredential());
+      if (this.chatRuntime !== undefined) {
+        await this.chatRuntime.refreshConfiguration();
+      }
       this.invalidateTests();
     } catch (_) {
       throw new ConfigurationFailure('save_failed');
@@ -237,6 +259,10 @@ export class ConfigurationService implements ConfigurationPageService {
     } else {
       this.verified.sol = undefined;
     }
+  }
+
+  private async hasAnyCredential(): Promise<boolean> {
+    return await this.vault.has('terra') || await this.vault.has('sol');
   }
 }
 

@@ -38,6 +38,7 @@ class AppSettingsRepository {
 - Normal Asset Store records remain available across routine process restarts and local overwrite installs. This is the supported release workflow for the single-user personal-phone product; “reset all configuration” must explicitly remove both aliases. Uninstall retention is neither requested nor claimed.
 - `has()` is an attribute-only query (`RETURN_TYPE: ATTRIBUTES`, `RETURN_LIMIT: 1`); it must not request plaintext just to show “configured”. There is no persistence-attribute migration path.
 - `getForRequest()` is the only API that may decode a secret. It is called inside the stream transport, held only while constructing the Authorization header, and is cleared immediately after dispatch.
+- Onboarding and bootstrap require at least one independently verified/stored model credential. Empty optional model fields are not written; each configured profile remains bound to its own alias.
 - `set()` rejects empty values, attempts update, adds on not-found, and handles the update/add duplicate race with one final update. `remove()` is idempotent for an absent alias.
 - Never add list/browse/export/import credential APIs, an RDB mirror, a Preferences shadow field, AppStorage/view-state secret, or a log statement containing a key.
 
@@ -55,7 +56,7 @@ class AppSettingsRepository {
 | --- | --- | --- |
 | Empty credential | `VaultFailure(AppError invalidRequest / credential_empty)` | Do not call Asset Store with it. |
 | Asset absent during `has`/`getForRequest`/`remove` | false, `undefined`, or successful no-op | Treat as ordinary unconfigured/idempotent state. |
-| Process restart or local overwrite install after a successful save | both aliases remain queryable | Route directly to chat when non-secret bootstrap settings are also valid. |
+| Process restart or local overwrite install after a successful save | each saved alias remains queryable | Route directly to chat when non-secret bootstrap settings are valid and at least one alias exists. |
 | A build attempts `IS_PERSISTENT` without a provisioned persistent-data profile | credential save fails safely | Remove the attribute and permission; do not fall back to Preferences/RDB or ask the user to keep re-entering secrets. |
 | Asset access denied, device locked, service unavailable, invalid argument, or unknown platform error | `VaultFailure` with sanitized `AppError` | Preserve only stable kind/code/user-safe copy; drop native message and bytes. |
 | Invalid URL | `PreferencesFailure('invalid_base_url')` | Do not write or flush a malformed/non-HTTPS endpoint. |

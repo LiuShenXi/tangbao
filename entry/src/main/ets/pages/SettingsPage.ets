@@ -220,7 +220,7 @@ export struct SettingsPage {
       });
       await this.loadSnapshot(service);
       await this.loadUsageSummary(service);
-      AppStorage.setOrCreate('tangbao.bootstrap.phase', this.terraConfigured && this.solConfigured ? 'ready' : 'needsOnboarding');
+      AppStorage.setOrCreate('tangbao.bootstrap.phase', this.terraConfigured || this.solConfigured ? 'ready' : 'needsOnboarding');
     } catch (error) {
       this.formMessage = error instanceof Error ? error.message : '设置未能保存，请重试。';
     } finally {
@@ -244,7 +244,7 @@ export struct SettingsPage {
     try {
       await service.clearModelCredential(model);
       await this.loadSnapshot(service);
-      AppStorage.setOrCreate('tangbao.bootstrap.phase', 'needsOnboarding');
+      AppStorage.setOrCreate('tangbao.bootstrap.phase', this.terraConfigured || this.solConfigured ? 'ready' : 'needsOnboarding');
     } catch (error) {
       this.formMessage = error instanceof Error ? error.message : '无法清除密钥。';
     }

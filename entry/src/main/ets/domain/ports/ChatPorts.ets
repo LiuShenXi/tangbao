@@ -112,6 +112,8 @@ export interface ChatRuntimeSettingsPort {
 export interface ChatRuntimeLifecyclePort {
   clearAllChats(): Promise<void>;
   onBackground(): Promise<void>;
+  /** Reloads the non-sensitive configured-model projection after settings change. */
+  refreshConfiguration(): Promise<void>;
 }
 
 /** Secure key storage boundary. UI code may ask only for configured state. */

@@ -136,7 +136,7 @@ class FakeSettings implements ChatRuntimeSettingsPort {
     }
     return {
       baseUrl: this.settings.baseUrl,
-      profiles: [copyProfile(this.settings.profiles[0]), copyProfile(this.settings.profiles[1])],
+      profiles: this.settings.profiles.map((profile: ModelProfile): ModelProfile => copyProfile(profile)),
       lastModelKind: this.settings.lastModelKind,
       terraEffort: this.settings.terraEffort,
       solEffort: this.settings.solEffort
@@ -151,6 +151,14 @@ class FakeSettings implements ChatRuntimeSettingsPort {
     } else {
       this.settings.solEffort = selection.effort;
     }
+  }
+
+  setConfiguredModels(kinds: Array<ModelKind>): void {
+    const profiles: Array<ModelProfile> = [];
+    for (let index = 0; index < kinds.length; index += 1) {
+      profiles.push(copyProfile(kinds[index] === 'terra' ? TERRA_MODEL_PROFILE : SOL_MODEL_PROFILE));
+    }
+    this.settings.profiles = profiles;
   }
 }
 
@@ -536,6 +544,29 @@ export async function verifyF3SnapshotsEverySupportedModelEffortCombination(): P
       );
     }
   }
+}
+
+export async function verifyConfiguredModelsAreProjectedAndLegacySelectionFallsBack(): Promise<void> {
+  const value = fixture();
+  value.settings.setConfiguredModels(['sol']);
+  await value.orchestrator.startNewSession();
+  let snapshot = value.orchestrator.getSnapshot();
+  assertCondition(
+    snapshot.availableModelKinds.length === 1 && snapshot.availableModelKinds[0] === 'sol' && snapshot.selection?.profile.kind === 'sol',
+    'The runtime must project only configured models and fall back from legacy Terra selection to Sol.'
+  );
+  assertCondition(await value.orchestrator.send({ text: 'fallback', modelKind: 'terra' }), 'A stale requested model must fall back to the configured profile.');
+  await settle();
+  assertCondition(value.network.requests[0].selection.profile.kind === 'sol', 'No request may be sent with an unconfigured profile.');
+  value.network.emit({ kind: 'completed' });
+  await settle();
+  value.settings.setConfiguredModels(['terra']);
+  await value.orchestrator.refreshConfiguration();
+  snapshot = value.orchestrator.getSnapshot();
+  assertCondition(
+    snapshot.availableModelKinds.length === 1 && snapshot.availableModelKinds[0] === 'terra' && snapshot.selection?.profile.kind === 'terra',
+    'Refreshing settings must replace removed choices and select the remaining configured profile.'
+  );
 }
 
 export async function verifyF3CompletesAfterCheckpointAndCoalescesUi(): Promise<void> {
@@ -1052,6 +1083,7 @@ export interface ChatOrchestratorContractCase {
 export const CHAT_ORCHESTRATOR_CONTRACT_CASES: Array<ChatOrchestratorContractCase> = [
   { name: 'creates a new turn from safe dynamic settings', verify: verifyF3CreatesTurnWithSafeSettingsAndDynamicSnapshots },
   { name: 'snapshots every approved model and effort combination', verify: verifyF3SnapshotsEverySupportedModelEffortCombination },
+  { name: 'projects configured models and falls back from removed selections', verify: verifyConfiguredModelsAreProjectedAndLegacySelectionFallsBack },
   { name: 'coalesces UI updates and checkpoints before completion', verify: verifyF3CompletesAfterCheckpointAndCoalescesUi },
   { name: 'publishes received deltas before terminal completion', verify: verifyF3PublishesReceivedDeltaBeforeCompletion },
   { name: 'stops and finalizes partial text as cancelled', verify: verifyF3StopCancelsAndFinalizesPartialText },
