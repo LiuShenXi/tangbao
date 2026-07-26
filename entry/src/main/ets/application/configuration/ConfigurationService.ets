@@ -1,22 +1,32 @@
-import { ChatRepositoryPort, ApiKeyVaultPort, ChatRuntimeLifecyclePort } from '../../domain/ports/ChatPorts';
-import { ModelKind } from '../../domain/model/ModelProfile';
-import { AppSettingsRepository, AppSettings } from '../../infrastructure/preferences/PreferencePolicy';
+import { ChatRepositoryPort, ApiKeyVaultPort, ChatRuntimeLifecyclePort, RelayAuthenticationPort, RelayProfilePort } from '../../domain/ports/ChatPorts';
+import { DEFAULT_MODEL_CATALOG, ModelKind } from '../../domain/model/ModelProfile';
+import { AppSettingsRepository } from '../../infrastructure/preferences/PreferencePolicy';
 import {
   ConfigurationFailure,
   ConnectionProbePort,
   ConnectionTestInput,
   ConnectionTestResult,
   OnboardingCommitInput,
+  RelayAuthenticationOutcome,
+  RelayLoginInput,
+  RelayRegistrationInput,
+  SafeModelConfiguration,
   SafeConfigurationSnapshot,
+  safeProbeMessage,
   SettingsCommitInput
 } from './ConfigurationContracts';
 import { ConfigurationPageService } from './ApplicationRuntime';
 import { UsageStatisticsPort } from '../usage/UsageStatistics';
 import { TokenUsageSummary, emptyTokenUsageSummary } from '../../domain/usage/TokenUsagePolicy';
+import { RelayProfile } from '../../domain/relay/RelayContracts';
 
-interface VerifiedRevision {
-  terra?: number;
-  sol?: number;
+type VerifiedRevision = Map<ModelKind, number>;
+
+interface ModelSettingsDraft {
+  baseUrl: string;
+  modelId: string;
+  revision: number;
+  apiKey?: string;
 }
 
 /**
@@ -31,7 +41,9 @@ export class ConfigurationService implements ConfigurationPageService {
   private readonly chats: ChatRepositoryPort;
   private readonly chatRuntime: ChatRuntimeLifecyclePort | undefined;
   private readonly usageStatistics: UsageStatisticsPort | undefined;
-  private verified: VerifiedRevision = {};
+  private readonly relayAuthentication: RelayAuthenticationPort | undefined;
+  private readonly relayProfiles: RelayProfilePort | undefined;
+  private verified: VerifiedRevision = new Map<ModelKind, number>();
   private readonly sensitiveClearers: Map<number, () => void> = new Map<number, () => void>();
   private nextClearerToken = 1;
 
@@ -41,7 +53,9 @@ export class ConfigurationService implements ConfigurationPageService {
     probe: ConnectionProbePort,
     chats: ChatRepositoryPort,
     chatRuntime?: ChatRuntimeLifecyclePort,
-    usageStatistics?: UsageStatisticsPort
+    usageStatistics?: UsageStatisticsPort,
+    relayAuthentication?: RelayAuthenticationPort,
+    relayProfiles?: RelayProfilePort
   ) {
     this.preferences = preferences;
     this.vault = vault;
@@ -49,21 +63,16 @@ export class ConfigurationService implements ConfigurationPageService {
     this.chats = chats;
     this.chatRuntime = chatRuntime;
     this.usageStatistics = usageStatistics;
+    this.relayAuthentication = relayAuthentication;
+    this.relayProfiles = relayProfiles;
   }
 
   async loadSnapshot(): Promise<SafeConfigurationSnapshot> {
-    const settings = await this.preferences.load();
-    return {
-      baseUrl: settings.baseUrl,
-      terraModelId: settings.terra.modelId,
-      terraDisplayName: settings.terra.displayName,
-      solModelId: settings.sol.modelId,
-      solDisplayName: settings.sol.displayName,
-      terraEffort: settings.terraEffort,
-      solEffort: settings.solEffort,
-      terraConfigured: await this.vault.has('terra'),
-      solConfigured: await this.vault.has('sol')
-    };
+    if (this.relayProfiles !== undefined) {
+      const profiles = await this.relayProfiles.listProfiles();
+      return { models: safeModelsFromRelay(profiles) };
+    }
+    return { models: await safeModelsFromVault(this.vault) };
   }
 
   async loadUsageSummary(): Promise<TokenUsageSummary> {
@@ -73,33 +82,51 @@ export class ConfigurationService implements ConfigurationPageService {
   }
 
   async test(input: ConnectionTestInput): Promise<ConnectionTestResult> {
+    if (this.relayProfiles !== undefined) {
+      const result = await this.relayProfiles.testProfile({
+        kind: input.modelKind,
+        baseUrl: input.baseUrl,
+        modelId: input.modelId,
+        displayName: input.displayName,
+        effort: input.effort,
+        apiKey: input.credentialOverride
+      });
+      if (result.status === 'connected') {
+        this.verified.set(input.modelKind, input.revision);
+        return { status: 'connected', message: '\u8FDE\u63A5\u6210\u529F\u3002' };
+      }
+      this.invalidateModel(input.modelKind);
+      const category = result.category ?? 'unavailable';
+      return { status: 'failed', category: category, message: safeProbeMessage(category) };
+    }
     let result: ConnectionTestResult;
     try {
       result = await this.probe.probe(input);
     } catch (_) {
-      result = { status: 'failed', category: 'unavailable', message: '服务暂不可用，请稍后重试。' };
+      result = { status: 'failed', category: 'unavailable', message: '\u670D\u52A1\u6682\u4E0D\u53EF\u7528\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002' };
     }
     if (result.status === 'connected') {
-      if (input.modelKind === 'terra') {
-        this.verified.terra = input.revision;
-      } else {
-        this.verified.sol = input.revision;
-      }
+      this.verified.set(input.modelKind, input.revision);
     } else {
       this.invalidateModel(input.modelKind);
     }
     return result;
   }
 
-  invalidateTests(model?: ModelKind): void {
-    if (model === undefined) {
-      this.verified = {};
-      return;
-    }
+  invalidateTests(): void {
+    this.verified.clear();
+  }
+
+  invalidateModelTest(model: ModelKind): void {
     this.invalidateModel(model);
   }
 
   async completeOnboarding(input: OnboardingCommitInput): Promise<void> {
+    if (this.relayAuthentication !== undefined) {
+      // The old local-key onboarding shape is deliberately not migrated or
+      // uploaded. Pages must use register() then relay profile save.
+      throw new ConfigurationFailure('invalid_draft');
+    }
     const terraCandidate = hasText(input.terraKey);
     const solCandidate = hasText(input.solKey);
     if (!terraCandidate && !solCandidate) {
@@ -144,34 +171,73 @@ export class ConfigurationService implements ConfigurationPageService {
   }
 
   async saveSettings(input: SettingsCommitInput): Promise<void> {
-    const current = await this.preferences.load();
-    const terraChanged = hasConnectionChange(current, 'terra', input);
-    const solChanged = hasConnectionChange(current, 'sol', input);
-    const terraCandidate = hasText(input.terraKey) || await this.vault.has('terra');
-    const solCandidate = hasText(input.solKey) || await this.vault.has('sol');
-    if (terraChanged && terraCandidate) {
-      this.requireVerified('terra', input.terraRevision);
-    }
-    if (solChanged && solCandidate) {
-      this.requireVerified('sol', input.solRevision);
+    if (this.relayProfiles !== undefined) {
+      try {
+        const currentProfiles = await this.relayProfiles.listProfiles();
+        let selected: ModelKind | undefined = undefined;
+        for (let index = 0; index < DEFAULT_MODEL_CATALOG.length; index += 1) {
+          const definition = DEFAULT_MODEL_CATALOG[index];
+          const draft = settingsFor(input, definition.kind);
+          if (draft === undefined) {
+            continue;
+          }
+          const credential = draft?.apiKey;
+          const existing = profileFor(currentProfiles, definition.kind);
+          if (!hasText(credential) && existing?.keyConfigured !== true) {
+            continue;
+          }
+          this.requireVerified(definition.kind, draft.revision);
+          await this.relayProfiles.saveProfile({
+            kind: definition.kind,
+            baseUrl: draft!.baseUrl,
+            modelId: draft!.modelId,
+            displayName: draft!.modelId,
+            effort: 'medium',
+            apiKey: credential
+          });
+          if (selected === undefined) {
+            selected = definition.kind;
+          }
+        }
+        if (selected === undefined) {
+          for (let index = 0; index < currentProfiles.length; index += 1) {
+            if (currentProfiles[index].keyConfigured) {
+              selected = currentProfiles[index].kind;
+              break;
+            }
+          }
+        }
+        if (selected === undefined) {
+          throw new ConfigurationFailure('invalid_draft');
+        }
+        await this.preferences.saveLastModel(selected);
+        if (this.chatRuntime !== undefined) { await this.chatRuntime.refreshConfiguration(); }
+        this.invalidateTests();
+        return;
+      } catch (error) {
+        if (error instanceof ConfigurationFailure) {
+          throw error;
+        }
+        throw new ConfigurationFailure('save_failed');
+      }
     }
     try {
-      await this.preferences.saveBaseUrl(input.baseUrl);
-      await this.preferences.saveEditableModelDetails('terra', input.terraModelId, input.terraDisplayName);
-      await this.preferences.saveEditableModelDetails('sol', input.solModelId, input.solDisplayName);
-      await this.preferences.saveEffort('terra', input.terraEffort);
-      await this.preferences.saveEffort('sol', input.solEffort);
-      if (hasText(input.terraKey)) {
-        await this.vault.set('terra', input.terraKey!);
+      let selected: ModelKind | undefined = undefined;
+      for (let index = 0; index < input.models.length; index += 1) {
+        const model = input.models[index];
+        if (hasText(model.apiKey)) {
+          this.requireVerified(model.modelKind, model.revision);
+          await this.vault.set(model.modelKind, model.apiKey!);
+          if (selected === undefined) {
+            selected = model.modelKind;
+          }
+        }
       }
-      if (hasText(input.solKey)) {
-        await this.vault.set('sol', input.solKey!);
-      }
+      if (selected !== undefined) await this.preferences.saveLastModel(selected);
       await this.preferences.saveOnboardingComplete(await this.hasAnyCredential());
       if (this.chatRuntime !== undefined) {
         await this.chatRuntime.refreshConfiguration();
       }
-      this.clearSensitiveDrafts();
       this.invalidateTests();
     } catch (error) {
       if (error instanceof ConfigurationFailure) {
@@ -182,6 +248,16 @@ export class ConfigurationService implements ConfigurationPageService {
   }
 
   async clearModelCredential(model: ModelKind): Promise<void> {
+    if (this.relayProfiles !== undefined) {
+      try {
+        await this.relayProfiles.removeProfile(model);
+        if (this.chatRuntime !== undefined) { await this.chatRuntime.refreshConfiguration(); }
+        this.invalidateTests();
+        return;
+      } catch (_) {
+        throw new ConfigurationFailure('save_failed');
+      }
+    }
     try {
       await this.vault.remove(model);
       await this.preferences.saveOnboardingComplete(await this.hasAnyCredential());
@@ -212,8 +288,13 @@ export class ConfigurationService implements ConfigurationPageService {
       // Remove secure data and non-secret settings separately; both operations
       // are idempotent, and a partial failure still causes the boot gate to
       // return to onboarding because at least one required condition is false.
-      await this.vault.remove('terra');
-      await this.vault.remove('sol');
+      if (this.relayAuthentication !== undefined) {
+        await this.relayAuthentication.signOut();
+      } else {
+        await this.vault.remove('terra');
+        await this.vault.remove('sol');
+        await this.vault.remove('grok');
+      }
       await this.preferences.clearAll();
       if (this.chatRuntime !== undefined) {
         await this.chatRuntime.clearAllChats();
@@ -246,23 +327,78 @@ export class ConfigurationService implements ConfigurationPageService {
     }
   }
 
+  async register(input: RelayRegistrationInput): Promise<RelayAuthenticationOutcome> {
+    if (this.relayAuthentication === undefined || !this.relayAuthentication.isConfigured()) {
+      throw new ConfigurationFailure('service_unavailable');
+    }
+    if (!isEmail(input.email) || input.password.length < 12) {
+      throw new ConfigurationFailure('invalid_draft');
+    }
+    try {
+      const state = await this.relayAuthentication.register(input.email.trim(), input.password);
+      if (!state.signedIn) {
+        throw new ConfigurationFailure('save_failed');
+      }
+      this.invalidateTests();
+      if (this.chatRuntime !== undefined) { await this.chatRuntime.refreshConfiguration(); }
+      return { signedIn: true };
+    } catch (error) {
+      if (error instanceof ConfigurationFailure) {
+        throw error;
+      }
+      throw new ConfigurationFailure('save_failed');
+    }
+  }
+
+  async login(input: RelayLoginInput): Promise<RelayAuthenticationOutcome> {
+    if (this.relayAuthentication === undefined || !this.relayAuthentication.isConfigured()) {
+      throw new ConfigurationFailure('service_unavailable');
+    }
+    if (!isEmail(input.email) || input.password.length === 0) {
+      throw new ConfigurationFailure('invalid_draft');
+    }
+    try {
+      const state = await this.relayAuthentication.login(input.email.trim(), input.password);
+      if (!state.signedIn) {
+        throw new ConfigurationFailure('save_failed');
+      }
+      if (this.chatRuntime !== undefined) { await this.chatRuntime.refreshConfiguration(); }
+      return { signedIn: true };
+    } catch (_) {
+      throw new ConfigurationFailure('save_failed');
+    }
+  }
+
+  async signOut(): Promise<void> {
+    if (this.relayAuthentication === undefined) {
+      throw new ConfigurationFailure('service_unavailable');
+    }
+    try {
+      await this.relayAuthentication.signOut();
+      this.clearSensitiveDrafts();
+    } catch (_) {
+      throw new ConfigurationFailure('save_failed');
+    }
+  }
+
   private requireVerified(model: ModelKind, revision: number | undefined): void {
-    const verified = model === 'terra' ? this.verified.terra : this.verified.sol;
+    const verified = this.verified.get(model);
     if (revision === undefined || verified !== revision) {
       throw new ConfigurationFailure('not_tested');
     }
   }
 
   private invalidateModel(model: ModelKind): void {
-    if (model === 'terra') {
-      this.verified.terra = undefined;
-    } else {
-      this.verified.sol = undefined;
-    }
+    this.verified.delete(model);
   }
 
   private async hasAnyCredential(): Promise<boolean> {
-    return await this.vault.has('terra') || await this.vault.has('sol');
+    for (let index = 0; index < DEFAULT_MODEL_CATALOG.length; index += 1) {
+      if (await this.vault.has(DEFAULT_MODEL_CATALOG[index].kind)) {
+        return true;
+      }
+    }
+    return false;
   }
 }
 
@@ -270,14 +406,52 @@ function hasText(value: string | undefined): boolean {
   return value !== undefined && value.trim().length > 0;
 }
 
-function hasConnectionChange(current: AppSettings, model: ModelKind, input: SettingsCommitInput): boolean {
-  if (current.baseUrl !== input.baseUrl.trim()) {
-    return true;
+function profileFor(profiles: Array<RelayProfile>, kind: ModelKind): RelayProfile | undefined {
+  for (let index = 0; index < profiles.length; index += 1) {
+    if (profiles[index].kind === kind) { return profiles[index]; }
   }
-  const details = model === 'terra' ? current.terra : current.sol;
-  const nextModelId = model === 'terra' ? input.terraModelId : input.solModelId;
-  if (details.modelId !== nextModelId.trim()) {
-    return true;
+  return undefined;
+}
+
+function settingsFor(input: SettingsCommitInput, kind: ModelKind): ModelSettingsDraft | undefined {
+  for (let index = 0; index < input.models.length; index += 1) {
+    if (input.models[index].modelKind === kind) {
+      return input.models[index];
+    }
   }
-  return model === 'terra' ? hasText(input.terraKey) : hasText(input.solKey);
+  return undefined;
+}
+
+function safeModelsFromRelay(profiles: Array<RelayProfile>): Array<SafeModelConfiguration> {
+  const models: Array<SafeModelConfiguration> = [];
+  for (let index = 0; index < DEFAULT_MODEL_CATALOG.length; index += 1) {
+    const definition = DEFAULT_MODEL_CATALOG[index];
+    const profile = profileFor(profiles, definition.kind);
+    models.push({
+      modelKind: definition.kind,
+      baseUrl: profile?.baseUrl ?? definition.baseUrl,
+      modelId: profile?.modelId ?? definition.modelId,
+      configured: profile?.keyConfigured === true
+    });
+  }
+  return models;
+}
+
+async function safeModelsFromVault(vault: ApiKeyVaultPort): Promise<Array<SafeModelConfiguration>> {
+  const models: Array<SafeModelConfiguration> = [];
+  for (let index = 0; index < DEFAULT_MODEL_CATALOG.length; index += 1) {
+    const definition = DEFAULT_MODEL_CATALOG[index];
+    models.push({
+      modelKind: definition.kind,
+      baseUrl: definition.baseUrl,
+      modelId: definition.modelId,
+      configured: await vault.has(definition.kind)
+    });
+  }
+  return models;
+}
+
+function isEmail(value: string): boolean {
+  const normalized = value.trim();
+  return normalized.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized);
 }

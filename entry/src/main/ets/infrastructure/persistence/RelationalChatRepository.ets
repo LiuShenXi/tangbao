@@ -5,7 +5,16 @@ import {
   SearchSource,
   ToolActivity
 } from '../../domain/chat/ChatEntities';
+import { selectRecentConversationTurns } from '../../domain/chat/ConversationPolicy';
 import { ChatRepositoryPort } from '../../domain/ports/ChatPorts';
+import {
+  RelayEvent,
+  RelayEventApplyResult,
+  RelayJobBinding,
+  RelayJobDescriptor,
+  RelayJobState,
+  RelaySubmissionCandidate
+} from '../../domain/relay/RelayContracts';
 import { AttachmentCleanupWorker } from './AttachmentCleanupWorker';
 import { AssistantDraftWriter } from './DraftCheckpointController';
 import {
@@ -201,6 +210,38 @@ export class RelationalChatRepository implements ChatRepositoryPort, AssistantDr
     });
   }
 
+  async createRelayTurn(
+    session: ChatSession,
+    userMessage: ChatMessage,
+    assistantPlaceholder: ChatMessage,
+    attachments: Array<Attachment>,
+    clientTurnId: string,
+    profileRevision: number
+  ): Promise<void> {
+    validateNewStreamingTurn(session, userMessage, assistantPlaceholder, clientTurnId);
+    if (!isProfileRevision(profileRevision)) {
+      throw new PersistenceFailure('invalid_row');
+    }
+    await this.database.transaction(async (): Promise<void> => {
+      if (await this.messageExists(userMessage.id) || await this.messageExists(assistantPlaceholder.id)) {
+        throw new PersistenceFailure('invalid_row');
+      }
+      await this.upsertSessionForTurn(session);
+      await this.insertMessage(userMessage, undefined);
+      await this.insertMessage(assistantPlaceholder, clientTurnId);
+      for (let index = 0; index < attachments.length; index += 1) {
+        if (attachments[index].messageId !== userMessage.id) {
+          throw new PersistenceFailure('invalid_row');
+        }
+        await this.upsertAttachment(attachments[index]);
+      }
+      await this.database.execute(
+        "INSERT INTO relay_jobs (assistant_message_id, user_message_id, client_turn_id, relay_job_id, profile_revision, state, last_applied_seq, upload_ids, acknowledged_at, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, 'submitting', 0, '', NULL, ?, ?)",
+        [assistantPlaceholder.id, userMessage.id, clientTurnId, profileRevision, assistantPlaceholder.createdAt, assistantPlaceholder.updatedAt]
+      );
+    });
+  }
+
   async restartAssistantTurn(
     session: ChatSession,
     userMessage: ChatMessage,
@@ -228,6 +269,281 @@ export class RelationalChatRepository implements ChatRepositoryPort, AssistantDr
         ]
       );
       return true;
+    });
+  }
+
+  async restartRelayAssistantTurn(
+    session: ChatSession,
+    userMessage: ChatMessage,
+    assistantPlaceholder: ChatMessage,
+    clientTurnId: string,
+    profileRevision: number
+  ): Promise<boolean> {
+    validateRestartStreamingTurn(session, userMessage, assistantPlaceholder, clientTurnId);
+    if (!isProfileRevision(profileRevision)) {
+      throw new PersistenceFailure('invalid_row');
+    }
+    return await this.database.transaction(async (): Promise<boolean> => {
+      if (!(await this.completedUserExists(userMessage)) || !(await this.restartableAssistantExists(assistantPlaceholder))) {
+        return false;
+      }
+      await this.upsertSessionForTurn(session);
+      await this.database.execute('DELETE FROM search_sources WHERE message_id = ?', [assistantPlaceholder.id]);
+      await this.database.execute('DELETE FROM tool_activities WHERE message_id = ?', [assistantPlaceholder.id]);
+      await this.database.execute(
+        "UPDATE messages SET text = '', status = 'streaming', model_kind = ?, model_id = ?, reasoning_effort = ?, reasoning_summary = NULL, input_tokens = NULL, output_tokens = NULL, total_tokens = NULL, updated_at = ?, stream_owner = ? " +
+        "WHERE id = ? AND role = 'assistant' AND status IN ('failed', 'cancelled', 'interrupted', 'completed')",
+        [
+          assistantPlaceholder.modelKind === undefined ? null : assistantPlaceholder.modelKind,
+          assistantPlaceholder.modelId === undefined ? null : assistantPlaceholder.modelId,
+          assistantPlaceholder.reasoningEffort === undefined ? null : assistantPlaceholder.reasoningEffort,
+          assistantPlaceholder.updatedAt,
+          clientTurnId,
+          assistantPlaceholder.id
+        ]
+      );
+      await this.database.execute('DELETE FROM relay_jobs WHERE assistant_message_id = ?', [assistantPlaceholder.id]);
+      await this.database.execute(
+        "INSERT INTO relay_jobs (assistant_message_id, user_message_id, client_turn_id, relay_job_id, profile_revision, state, last_applied_seq, upload_ids, acknowledged_at, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, 'submitting', 0, '', NULL, ?, ?)",
+        [assistantPlaceholder.id, userMessage.id, clientTurnId, profileRevision, assistantPlaceholder.createdAt, assistantPlaceholder.updatedAt]
+      );
+      return true;
+    });
+  }
+
+  async bindRelayJob(assistantMessageId: string, clientTurnId: string, job: RelayJobDescriptor): Promise<RelayJobBinding> {
+    if (!isOpaqueId(assistantMessageId) || !isOpaqueId(clientTurnId) || !isOpaqueId(job.id) || !isProfileRevision(job.profileRevision) || !isSequence(job.lastSequence)) {
+      throw new PersistenceFailure('invalid_row');
+    }
+    return await this.database.transaction(async (): Promise<RelayJobBinding> => {
+      const rows = await this.database.query(
+        "SELECT client_turn_id, last_applied_seq FROM relay_jobs WHERE assistant_message_id = ? AND state = 'submitting' AND relay_job_id IS NULL",
+        [assistantMessageId]
+      );
+      if (rows.length !== 1 || rows[0].get('client_turn_id') !== clientTurnId) {
+        throw new PersistenceFailure('invalid_row');
+      }
+      const now = Date.now();
+      await this.database.execute(
+        'UPDATE relay_jobs SET relay_job_id = ?, profile_revision = ?, state = ?, updated_at = ? WHERE assistant_message_id = ? AND client_turn_id = ? AND relay_job_id IS NULL',
+        [job.id, job.profileRevision, job.state, now, assistantMessageId, clientTurnId]
+      );
+      return {
+        assistantMessageId: assistantMessageId,
+        clientTurnId: clientTurnId,
+        relayJobId: job.id,
+        profileRevision: job.profileRevision,
+        lastAppliedSequence: 0,
+        state: job.state
+      };
+    });
+  }
+
+  async setRelayUploadIds(assistantMessageId: string, clientTurnId: string, uploadIds: Array<string>): Promise<void> {
+    if (!isOpaqueId(assistantMessageId) || !isOpaqueId(clientTurnId)) {
+      throw new PersistenceFailure('invalid_row');
+    }
+    const serialized = serializeRelayUploadIds(uploadIds);
+    await this.database.write(async (): Promise<void> => {
+      await this.database.execute(
+        "UPDATE relay_jobs SET upload_ids = ?, updated_at = ? WHERE assistant_message_id = ? AND client_turn_id = ? AND state = 'submitting' AND relay_job_id IS NULL",
+        [serialized, Date.now(), assistantMessageId, clientTurnId]
+      );
+    });
+  }
+
+  async listRelayJobBindings(): Promise<Array<RelayJobBinding>> {
+    const rows = await this.database.query(
+      "SELECT assistant_message_id, client_turn_id, relay_job_id, profile_revision, state, last_applied_seq FROM relay_jobs WHERE (state IN ('submitting', 'queued', 'running') OR (state IN ('completed', 'failed', 'cancelled') AND acknowledged_at IS NULL)) ORDER BY updated_at ASC"
+    );
+    const result: Array<RelayJobBinding> = [];
+    for (let index = 0; index < rows.length; index += 1) {
+      result.push(mapRelayJobBindingRow(rows[index]));
+    }
+    return result;
+  }
+
+  async listRelaySubmissionCandidates(): Promise<Array<RelaySubmissionCandidate>> {
+    return await this.database.transaction(async (): Promise<Array<RelaySubmissionCandidate>> => {
+      const rows = await this.database.query(
+        "SELECT assistant_message_id, user_message_id, client_turn_id, relay_job_id, profile_revision, state, last_applied_seq, upload_ids FROM relay_jobs WHERE state = 'submitting' AND relay_job_id IS NULL ORDER BY updated_at ASC"
+      );
+      const candidates: Array<RelaySubmissionCandidate> = [];
+      for (let index = 0; index < rows.length; index += 1) {
+        const binding = mapRelayJobBindingRow(rows[index]);
+        const userMessageId = rows[index].get('user_message_id');
+        if (typeof userMessageId !== 'string' || !isOpaqueId(userMessageId)) {
+          // This row predates the relay-release association and cannot be
+          // safely recreated. It is never inferred from local history.
+          continue;
+        }
+        const messageRows = await this.database.query(
+          'SELECT * FROM messages WHERE id IN (?, ?)',
+          [userMessageId, binding.assistantMessageId]
+        );
+        if (messageRows.length !== 2) {
+          throw new PersistenceFailure('invalid_row');
+        }
+        let user: ChatMessage | undefined = undefined;
+        let assistant: ChatMessage | undefined = undefined;
+        for (let messageIndex = 0; messageIndex < messageRows.length; messageIndex += 1) {
+          const message = mapMessageRow(messageRows[messageIndex]);
+          if (message.id === userMessageId) {
+            user = message;
+          } else if (message.id === binding.assistantMessageId) {
+            assistant = message;
+          }
+        }
+        if (
+          user === undefined || assistant === undefined || user.role !== 'user' || user.status !== 'completed' ||
+          assistant.role !== 'assistant' || assistant.status !== 'streaming' || user.sessionId !== assistant.sessionId ||
+          assistant.modelKind === undefined
+        ) {
+          throw new PersistenceFailure('invalid_row');
+        }
+        const sessionRows = await this.database.query('SELECT * FROM sessions WHERE id = ?', [user.sessionId]);
+        if (sessionRows.length !== 1) {
+          throw new PersistenceFailure('invalid_row');
+        }
+        const allMessages = await this.listMessages(user.sessionId);
+        const priorMessages: Array<ChatMessage> = [];
+        for (let messageIndex = 0; messageIndex < allMessages.length; messageIndex += 1) {
+          const message = allMessages[messageIndex];
+          if (message.id !== user.id && message.id !== assistant.id) {
+            priorMessages.push(message);
+          }
+        }
+        candidates.push({
+          binding: binding,
+          session: mapSessionRow(sessionRows[0]),
+          user: user,
+          assistant: assistant,
+          history: selectRecentConversationTurns(priorMessages),
+          attachments: await this.listAttachments(user.id),
+          uploadIds: parseRelayUploadIds(rows[index].get('upload_ids')),
+          profileKind: assistant.modelKind
+        });
+      }
+      return candidates;
+    });
+  }
+
+  async applyRelayEvent(binding: RelayJobBinding, event: RelayEvent, updatedAt: number): Promise<RelayEventApplyResult> {
+    if (!isOpaqueId(binding.assistantMessageId) || binding.relayJobId === undefined || !isOpaqueId(binding.relayJobId) || !isSequence(event.seq)) {
+      throw new PersistenceFailure('invalid_row');
+    }
+    return await this.database.transaction(async (): Promise<RelayEventApplyResult> => {
+      const rows = await this.database.query(
+        'SELECT client_turn_id, relay_job_id, profile_revision, state, last_applied_seq FROM relay_jobs WHERE assistant_message_id = ?',
+        [binding.assistantMessageId]
+      );
+      if (rows.length !== 1) {
+        throw new PersistenceFailure('invalid_row');
+      }
+      const current = mapRelayJobBindingRowWithAssistant(rows[0], binding.assistantMessageId);
+      if (current.relayJobId !== binding.relayJobId || current.clientTurnId !== binding.clientTurnId) {
+        throw new PersistenceFailure('invalid_row');
+      }
+      if (event.seq <= current.lastAppliedSequence) {
+        return { outcome: 'duplicate', binding: current, terminal: isTerminalEvent(event) };
+      }
+      if (event.seq !== current.lastAppliedSequence + 1) {
+        return { outcome: 'gap', binding: current, terminal: false };
+      }
+
+      let nextState: RelayJobState = current.state === 'submitting' ? 'queued' : current.state as RelayJobState;
+      if (event.type === 'text_delta' && event.textDelta !== undefined) {
+        await this.database.execute(
+          "UPDATE messages SET text = text || ?, updated_at = ? WHERE id = ? AND role = 'assistant' AND status = 'streaming'",
+          [event.textDelta, updatedAt, binding.assistantMessageId]
+        );
+      }
+      if (event.type === 'reasoning_summary_delta' && event.reasoningSummaryDelta !== undefined) {
+        await this.database.execute(
+          "UPDATE messages SET reasoning_summary = substr(COALESCE(reasoning_summary, '') || ?, 1, 4096), updated_at = ? WHERE id = ? AND role = 'assistant' AND status = 'streaming'",
+          [event.reasoningSummaryDelta, updatedAt, binding.assistantMessageId]
+        );
+      }
+      if (event.type === 'sources' && event.sources !== undefined) {
+        await this.database.execute('DELETE FROM search_sources WHERE message_id = ?', [binding.assistantMessageId]);
+        for (let index = 0; index < event.sources.length; index += 1) {
+          const source = event.sources[index];
+          await this.upsertSearchSource({
+            id: source.id,
+            messageId: binding.assistantMessageId,
+            title: source.title,
+            url: source.url,
+            domain: source.domain,
+            citationStart: source.citationStart,
+            citationEnd: source.citationEnd
+          });
+        }
+      }
+      if (event.type === 'tool_activity' && event.activity !== undefined) {
+        await this.upsertToolActivity({
+          id: event.activity.id,
+          messageId: binding.assistantMessageId,
+          kind: event.activity.kind,
+          displayText: event.activity.displayText,
+          status: event.activity.status,
+          createdAt: event.activity.createdAt
+        });
+      }
+      if (event.type === 'terminal') {
+        nextState = event.terminalStatus === undefined ? 'failed' : event.terminalStatus;
+        await this.database.execute(
+          'UPDATE messages SET status = ?, input_tokens = ?, output_tokens = ?, total_tokens = ?, updated_at = ?, stream_owner = NULL WHERE id = ? AND role = \'assistant\' AND status = \'streaming\'',
+          [
+            nextState,
+            event.usage === undefined ? null : event.usage.inputTokens,
+            event.usage === undefined ? null : event.usage.outputTokens,
+            event.usage === undefined ? null : event.usage.totalTokens,
+            updatedAt,
+            binding.assistantMessageId
+          ]
+        );
+      }
+      await this.database.execute(
+        'UPDATE relay_jobs SET last_applied_seq = ?, state = ?, updated_at = ? WHERE assistant_message_id = ? AND last_applied_seq = ?',
+        [event.seq, nextState, updatedAt, binding.assistantMessageId, current.lastAppliedSequence]
+      );
+      const next: RelayJobBinding = {
+        assistantMessageId: current.assistantMessageId,
+        clientTurnId: current.clientTurnId,
+        relayJobId: current.relayJobId,
+        profileRevision: current.profileRevision,
+        lastAppliedSequence: event.seq,
+        state: nextState
+      };
+      return { outcome: 'applied', binding: next, terminal: isTerminalEvent(event) };
+    });
+  }
+
+  async markRelayJobAcknowledged(binding: RelayJobBinding, acknowledgedAt: number): Promise<void> {
+    if (
+      !isOpaqueId(binding.assistantMessageId) || !isOpaqueId(binding.clientTurnId) || binding.relayJobId === undefined ||
+      !isOpaqueId(binding.relayJobId) || !isSequence(binding.lastAppliedSequence) ||
+      (binding.state !== 'completed' && binding.state !== 'failed' && binding.state !== 'cancelled') ||
+      !Number.isInteger(acknowledgedAt) || acknowledgedAt <= 0
+    ) {
+      throw new PersistenceFailure('invalid_row');
+    }
+    await this.database.transaction(async (): Promise<void> => {
+      const rows = await this.database.query(
+        'SELECT client_turn_id, relay_job_id, state, last_applied_seq, acknowledged_at FROM relay_jobs WHERE assistant_message_id = ?',
+        [binding.assistantMessageId]
+      );
+      if (rows.length !== 1 || rows[0].get('client_turn_id') !== binding.clientTurnId || rows[0].get('relay_job_id') !== binding.relayJobId ||
+        rows[0].get('state') !== binding.state || rows[0].get('last_applied_seq') !== binding.lastAppliedSequence) {
+        throw new PersistenceFailure('invalid_row');
+      }
+      if (rows[0].get('acknowledged_at') !== null) {
+        return;
+      }
+      await this.database.execute(
+        'UPDATE relay_jobs SET acknowledged_at = ?, updated_at = ? WHERE assistant_message_id = ? AND acknowledged_at IS NULL',
+        [acknowledgedAt, acknowledgedAt, binding.assistantMessageId]
+      );
     });
   }
 
@@ -275,10 +591,17 @@ export class RelationalChatRepository implements ChatRepositoryPort, AssistantDr
 
   async recoverInterruptedStreams(): Promise<number> {
     return this.database.write(async (): Promise<number> => {
-      const rows = await this.database.query("SELECT COUNT(*) AS count FROM messages WHERE status = 'streaming'");
+      // Legacy, unbound rows may still be made locally terminal after a
+      // storage-recovery failure. Relay-owned rows retain their job/cursor and
+      // must instead be replayed on the next authenticated lifecycle event.
+      const rows = await this.database.query(
+        "SELECT COUNT(*) AS count FROM messages WHERE status = 'streaming' AND id NOT IN (SELECT assistant_message_id FROM relay_jobs WHERE state IN ('submitting', 'queued', 'running'))"
+      );
       const count = readCount(rows);
       if (count > 0) {
-        await this.database.execute("UPDATE messages SET status = 'interrupted', stream_owner = NULL WHERE status = 'streaming'");
+        await this.database.execute(
+          "UPDATE messages SET status = 'interrupted', stream_owner = NULL WHERE status = 'streaming' AND id NOT IN (SELECT assistant_message_id FROM relay_jobs WHERE state IN ('submitting', 'queued', 'running'))"
+        );
       }
       return count;
     });
@@ -306,10 +629,10 @@ export class RelationalChatRepository implements ChatRepositoryPort, AssistantDr
   private async insertMessage(message: ChatMessage, ownerId: string | undefined): Promise<void> {
     const row = toMessageRow(message);
     await this.database.execute(
-      'INSERT INTO messages (id, session_id, role, text, status, model_kind, model_id, reasoning_effort, input_tokens, output_tokens, total_tokens, created_at, updated_at, stream_owner) ' +
-      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO messages (id, session_id, role, text, status, model_kind, model_id, reasoning_effort, reasoning_summary, input_tokens, output_tokens, total_tokens, created_at, updated_at, stream_owner) ' +
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       rowValues(row, [
-        'id', 'session_id', 'role', 'text', 'status', 'model_kind', 'model_id', 'reasoning_effort', 'input_tokens',
+        'id', 'session_id', 'role', 'text', 'status', 'model_kind', 'model_id', 'reasoning_effort', 'reasoning_summary', 'input_tokens',
         'output_tokens', 'total_tokens', 'created_at', 'updated_at'
       ]).concat([ownerId === undefined ? null : ownerId])
     );
@@ -318,13 +641,13 @@ export class RelationalChatRepository implements ChatRepositoryPort, AssistantDr
   private async upsertMessage(message: ChatMessage): Promise<void> {
     const row = toMessageRow(message);
     await this.database.execute(
-      'INSERT INTO messages (id, session_id, role, text, status, model_kind, model_id, reasoning_effort, input_tokens, output_tokens, total_tokens, created_at, updated_at) ' +
-      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+      'INSERT INTO messages (id, session_id, role, text, status, model_kind, model_id, reasoning_effort, reasoning_summary, input_tokens, output_tokens, total_tokens, created_at, updated_at) ' +
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
       'ON CONFLICT(id) DO UPDATE SET session_id = excluded.session_id, role = excluded.role, text = excluded.text, status = excluded.status, ' +
-      'model_kind = excluded.model_kind, model_id = excluded.model_id, reasoning_effort = excluded.reasoning_effort, input_tokens = excluded.input_tokens, ' +
+      'model_kind = excluded.model_kind, model_id = excluded.model_id, reasoning_effort = excluded.reasoning_effort, reasoning_summary = excluded.reasoning_summary, input_tokens = excluded.input_tokens, ' +
       'output_tokens = excluded.output_tokens, total_tokens = excluded.total_tokens, updated_at = excluded.updated_at',
       rowValues(row, [
-        'id', 'session_id', 'role', 'text', 'status', 'model_kind', 'model_id', 'reasoning_effort', 'input_tokens',
+        'id', 'session_id', 'role', 'text', 'status', 'model_kind', 'model_id', 'reasoning_effort', 'reasoning_summary', 'input_tokens',
         'output_tokens', 'total_tokens', 'created_at', 'updated_at'
       ])
     );
@@ -365,10 +688,10 @@ export class RelationalChatRepository implements ChatRepositoryPort, AssistantDr
   private async updateFinalAssistant(message: ChatMessage, ownerId: string): Promise<void> {
     const row = toMessageRow(message);
     await this.database.execute(
-      'UPDATE messages SET text = ?, status = ?, model_kind = ?, model_id = ?, reasoning_effort = ?, input_tokens = ?, output_tokens = ?, total_tokens = ?, updated_at = ?, stream_owner = NULL ' +
+      'UPDATE messages SET text = ?, status = ?, model_kind = ?, model_id = ?, reasoning_effort = ?, reasoning_summary = ?, input_tokens = ?, output_tokens = ?, total_tokens = ?, updated_at = ?, stream_owner = NULL ' +
       "WHERE id = ? AND role = 'assistant' AND status = 'streaming' AND stream_owner = ?",
       rowValues(row, [
-        'text', 'status', 'model_kind', 'model_id', 'reasoning_effort', 'input_tokens', 'output_tokens', 'total_tokens', 'updated_at', 'id'
+        'text', 'status', 'model_kind', 'model_id', 'reasoning_effort', 'reasoning_summary', 'input_tokens', 'output_tokens', 'total_tokens', 'updated_at', 'id'
       ]).concat([ownerId])
     );
   }
@@ -525,4 +848,87 @@ function readCount(rows: Array<PersistenceRow>): number {
     throw new PersistenceFailure('invalid_row');
   }
   return value;
+}
+
+function mapRelayJobBindingRow(row: PersistenceRow): RelayJobBinding {
+  const assistantMessageId = row.get('assistant_message_id');
+  if (typeof assistantMessageId !== 'string') {
+    throw new PersistenceFailure('invalid_row');
+  }
+  return mapRelayJobBindingRowWithAssistant(row, assistantMessageId);
+}
+
+function mapRelayJobBindingRowWithAssistant(row: PersistenceRow, assistantMessageId: string): RelayJobBinding {
+  const clientTurnId = row.get('client_turn_id');
+  const relayJobId = row.get('relay_job_id');
+  const profileRevision = row.get('profile_revision');
+  const state = row.get('state');
+  const lastAppliedSequence = row.get('last_applied_seq');
+  if (
+    clientTurnId === undefined || relayJobId === undefined || profileRevision === undefined || state === undefined || lastAppliedSequence === undefined ||
+    !isOpaqueId(assistantMessageId) || typeof clientTurnId !== 'string' || !isOpaqueId(clientTurnId) ||
+    (relayJobId !== null && (typeof relayJobId !== 'string' || !isOpaqueId(relayJobId))) ||
+    !isProfileRevision(profileRevision) || !isRelayBindingState(state) || !isSequence(lastAppliedSequence)
+  ) {
+    throw new PersistenceFailure('invalid_row');
+  }
+  return {
+    assistantMessageId: assistantMessageId,
+    clientTurnId: clientTurnId as string,
+    relayJobId: relayJobId === null ? undefined : relayJobId as string,
+    profileRevision: profileRevision as number,
+    lastAppliedSequence: lastAppliedSequence as number,
+    state: state as RelayJobState | 'submitting'
+  };
+}
+
+function isOpaqueId(value: string): boolean {
+  return /^[A-Za-z0-9._-]{1,160}$/.test(value);
+}
+
+function serializeRelayUploadIds(uploadIds: Array<string>): string {
+  if (uploadIds.length > 4) {
+    throw new PersistenceFailure('invalid_row');
+  }
+  for (let index = 0; index < uploadIds.length; index += 1) {
+    if (!isOpaqueId(uploadIds[index])) {
+      throw new PersistenceFailure('invalid_row');
+    }
+  }
+  return uploadIds.join(',');
+}
+
+function parseRelayUploadIds(value: SqlValue | undefined): Array<string> {
+  if (typeof value !== 'string') {
+    throw new PersistenceFailure('invalid_row');
+  }
+  if (value.length === 0) {
+    return [];
+  }
+  const uploadIds = value.split(',');
+  if (uploadIds.length > 4) {
+    throw new PersistenceFailure('invalid_row');
+  }
+  for (let index = 0; index < uploadIds.length; index += 1) {
+    if (!isOpaqueId(uploadIds[index])) {
+      throw new PersistenceFailure('invalid_row');
+    }
+  }
+  return uploadIds;
+}
+
+function isProfileRevision(value: SqlValue): boolean {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 && value < Number.MAX_SAFE_INTEGER;
+}
+
+function isSequence(value: SqlValue): boolean {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < Number.MAX_SAFE_INTEGER;
+}
+
+function isRelayBindingState(value: SqlValue): boolean {
+  return value === 'submitting' || value === 'queued' || value === 'running' || value === 'completed' || value === 'failed' || value === 'cancelled';
+}
+
+function isTerminalEvent(event: RelayEvent): boolean {
+  return event.type === 'terminal';
 }

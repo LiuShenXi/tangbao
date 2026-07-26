@@ -5,6 +5,8 @@ import {
   SCHEMA_V1_SQL,
   SCHEMA_V2_SQL,
   SCHEMA_V3_SQL,
+  SCHEMA_V4_SQL,
+  SCHEMA_V5_SQL,
   TANGBAO_SCHEMA_VERSION
 } from './PersistenceContracts';
 
@@ -12,7 +14,7 @@ import {
 export async function migrateTangbaoSchema(database: PersistenceGateway): Promise<void> {
   const rows = await database.query('PRAGMA user_version');
   const version = readUserVersion(rows);
-  if (version !== 0 && version !== 1 && version !== 2 && version !== TANGBAO_SCHEMA_VERSION) {
+  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== TANGBAO_SCHEMA_VERSION) {
     throw new PersistenceFailure('migration_unsupported');
   }
 
@@ -33,6 +35,14 @@ export async function migrateTangbaoSchema(database: PersistenceGateway): Promis
     await ensureColumn(database, 'attachments', 'width', SCHEMA_V3_SQL[1]);
     await ensureColumn(database, 'attachments', 'height', SCHEMA_V3_SQL[2]);
     await ensureColumn(database, 'attachments', 'byte_size', SCHEMA_V3_SQL[3]);
+    await ensureColumn(database, 'messages', 'reasoning_summary', SCHEMA_V4_SQL[0]);
+    for (let index = 1; index < SCHEMA_V4_SQL.length; index += 1) {
+      await database.execute(SCHEMA_V4_SQL[index]);
+    }
+    await ensureColumn(database, 'relay_jobs', 'user_message_id', SCHEMA_V5_SQL[0]);
+    await ensureColumn(database, 'relay_jobs', 'upload_ids', SCHEMA_V5_SQL[1]);
+    await ensureColumn(database, 'relay_jobs', 'acknowledged_at', SCHEMA_V5_SQL[2]);
+    await database.execute(SCHEMA_V5_SQL[3]);
     if (version !== TANGBAO_SCHEMA_VERSION) {
       await database.execute(`PRAGMA user_version = ${TANGBAO_SCHEMA_VERSION}`);
     }
@@ -41,7 +51,7 @@ export async function migrateTangbaoSchema(database: PersistenceGateway): Promis
 
 async function ensureColumn(
   database: PersistenceGateway,
-  table: 'messages' | 'attachments',
+  table: 'messages' | 'attachments' | 'relay_jobs',
   column: string,
   alterSql: string
 ): Promise<void> {

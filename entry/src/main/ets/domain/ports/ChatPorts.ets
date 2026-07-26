@@ -8,6 +8,23 @@ import {
   ToolActivity
 } from '../chat/ChatEntities';
 import { ModelKind, ModelProfile, ModelSelection, ReasoningEffort } from '../model/ModelProfile';
+import {
+  RelayAuthenticationState,
+  RelayEvent,
+  RelayEventApplyResult,
+  RelayEventObserver,
+  RelayHistoryTurn,
+  RelayJobBinding,
+  RelayJobCreateInput,
+  RelayJobDescriptor,
+  RelaySubmissionCandidate,
+  RelayProfile,
+  RelayProfileValidationResult,
+  RelayProfileUpsert,
+  RelaySession,
+  RelaySubscription,
+  RelayUpload
+} from '../relay/RelayContracts';
 
 /** Persisted data boundary. RDB rows are never exposed outside an adapter. */
 export interface ChatRepositoryPort {
@@ -48,6 +65,33 @@ export interface ChatRepositoryPort {
     ownerId: string
   ): Promise<void>;
   recoverInterruptedStreams(): Promise<number>;
+  /** Persists a new relay-owned placeholder and its idempotency key atomically. */
+  createRelayTurn(
+    session: ChatSession,
+    userMessage: ChatMessage,
+    assistantPlaceholder: ChatMessage,
+    attachments: Array<Attachment>,
+    clientTurnId: string,
+    profileRevision: number
+  ): Promise<void>;
+  /** Reuses an existing assistant row while replacing its idempotent relay binding. */
+  restartRelayAssistantTurn(
+    session: ChatSession,
+    userMessage: ChatMessage,
+    assistantPlaceholder: ChatMessage,
+    clientTurnId: string,
+    profileRevision: number
+  ): Promise<boolean>;
+  /** Saves current-turn upload identities before the idempotent job create call. */
+  setRelayUploadIds(assistantMessageId: string, clientTurnId: string, uploadIds: Array<string>): Promise<void>;
+  bindRelayJob(assistantMessageId: string, clientTurnId: string, job: RelayJobDescriptor): Promise<RelayJobBinding>;
+  listRelayJobBindings(): Promise<Array<RelayJobBinding>>;
+  /** Rebuilds only unbound, relay-release submissions for idempotent cold-start retry. */
+  listRelaySubmissionCandidates(): Promise<Array<RelaySubmissionCandidate>>;
+  /** Applies only the next event sequence with its text/summary/terminal row update in one transaction. */
+  applyRelayEvent(binding: RelayJobBinding, event: RelayEvent, updatedAt: number): Promise<RelayEventApplyResult>;
+  /** Records a successful terminal acknowledgement so cold start does not replay an already-acked job. */
+  markRelayJobAcknowledged(binding: RelayJobBinding, acknowledgedAt: number): Promise<void>;
 }
 
 /**
@@ -83,6 +127,42 @@ export interface RequestCancellation {
   cancel(): void;
 }
 
+/** Durable relay boundary. It owns no local persistence and never exposes raw JSON. */
+export interface RelayChatPort {
+  uploadImage(image: RequestImageData): Promise<RelayUpload>;
+  createJob(input: RelayJobCreateInput): Promise<RelayJobDescriptor>;
+  getJob(jobId: string): Promise<RelayJobDescriptor>;
+  replay(jobId: string, afterSequence: number, observer: RelayEventObserver): Promise<RelaySubscription>;
+  acknowledge(jobId: string, lastSequence: number): Promise<void>;
+  cancel(jobId: string): Promise<RelayJobDescriptor>;
+}
+
+/** The access credential is process-local; only its opaque refresh value is securely persisted. */
+export interface RelayAuthenticationPort {
+  /** Deployment wiring, not a user-editable profile setting. */
+  isConfigured(): boolean;
+  restore(): Promise<RelayAuthenticationState>;
+  register(email: string, password: string): Promise<RelayAuthenticationState>;
+  login(email: string, password: string): Promise<RelayAuthenticationState>;
+  signOut(): Promise<void>;
+}
+
+/** Relay profile metadata is safe to display; API keys are request-only replacement values. */
+export interface RelayProfilePort {
+  listProfiles(): Promise<Array<RelayProfile>>;
+  /** Tests a draft against the relay without changing the saved server profile. */
+  testProfile(profile: RelayProfileUpsert): Promise<RelayProfileValidationResult>;
+  saveProfile(profile: RelayProfileUpsert): Promise<RelayProfile>;
+  removeProfile(kind: ModelKind): Promise<void>;
+}
+
+/** Secure storage for a refresh credential only. No access token belongs in Preferences or RDB. */
+export interface RefreshCredentialVaultPort {
+  load(): Promise<string | undefined>;
+  save(value: string): Promise<void>;
+  clear(): Promise<void>;
+}
+
 /** Narrow Responses-only transport boundary; no provider registry is implied. */
 export interface ResponsesNetworkPort {
   stream(request: ChatRequestContract, observer: ResponseStreamObserver): Promise<RequestCancellation>;
@@ -100,6 +180,7 @@ export interface ChatRuntimeSettings {
   lastModelKind: ModelKind;
   terraEffort: ReasoningEffort;
   solEffort: ReasoningEffort;
+  grokEffort: ReasoningEffort;
 }
 
 /** Chat may obtain request-safe metadata, but it can never obtain a credential value through this port. */

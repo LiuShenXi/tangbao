@@ -1,0 +1,140 @@
+import type { RelayEventWithoutSequence, SafeRelayError } from './contracts.js';
+
+const MAX_FRAME_BYTES = 64 * 1024;
+
+export async function* sseDataFrames(body: AsyncIterable<unknown>): AsyncGenerator<string> {
+  const decoder = new TextDecoder();
+  let buffered = '';
+  for await (const chunk of body) {
+    if (!(chunk instanceof Uint8Array)) throw new Error('sse_chunk_invalid');
+    buffered += decoder.decode(chunk, { stream: true });
+    if (Buffer.byteLength(buffered, 'utf8') > MAX_FRAME_BYTES * 2) throw new Error('sse_frame_too_large');
+    let boundary = frameBoundary(buffered);
+    while (boundary !== undefined) {
+      const frame = buffered.slice(0, boundary.start);
+      buffered = buffered.slice(boundary.end);
+      if (Buffer.byteLength(frame, 'utf8') > MAX_FRAME_BYTES) throw new Error('sse_frame_too_large');
+      const data = frame.split(/\r?\n/)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trimStart())
+        .join('\n');
+      if (data.length > 0) yield data;
+      boundary = frameBoundary(buffered);
+    }
+  }
+  buffered += decoder.decode();
+  if (buffered.trim().length > 0) throw new Error('sse_truncated');
+}
+
+export class ProviderEventDecoder {
+  private phase: 'preparing' | 'reasoning' | 'searching' | 'generating' = 'preparing';
+
+  public decode(frame: string): RelayEventWithoutSequence[] {
+    if (frame === '[DONE]') return [];
+    let value: unknown;
+    try {
+      value = JSON.parse(frame);
+    } catch {
+      return [];
+    }
+    if (!isRecord(value) || typeof value.type !== 'string') return [];
+    switch (value.type) {
+      case 'response.created':
+      case 'response.in_progress':
+        return this.toPhase('preparing');
+      case 'response.reasoning_summary_text.delta': {
+        const delta = stringField(value, 'delta', 2_000);
+        return delta === undefined ? [] : [...this.toPhase('reasoning'), { type: 'reasoning_summary_delta', delta }];
+      }
+      case 'response.output_text.delta': {
+        const delta = stringField(value, 'delta', 8_000);
+        return delta === undefined ? [] : [...this.toPhase('generating'), { type: 'text_delta', delta }];
+      }
+      case 'response.web_search_call.in_progress':
+        return [...this.toPhase('searching'), { type: 'tool_activity', kind: 'webSearch', status: 'started', displayText: 'Searching the web' }];
+      case 'response.web_search_call.completed': {
+        const sources = safeSources(value.sources);
+        return sources.length === 0
+          ? [{ type: 'tool_activity', kind: 'webSearch', status: 'completed', displayText: 'Web search complete' }]
+          : [{ type: 'tool_activity', kind: 'webSearch', status: 'completed', displayText: 'Web search complete' }, { type: 'sources', sources }];
+      }
+      case 'response.completed':
+        return [{ type: 'terminal', status: 'completed', ...safeUsage(value.response) }];
+      case 'response.failed':
+      case 'error':
+        return [{ type: 'terminal', status: 'failed', code: 'upstream_protocol_error', retryable: true }];
+      default:
+        return [];
+    }
+  }
+
+  private toPhase(next: 'preparing' | 'reasoning' | 'searching' | 'generating'): RelayEventWithoutSequence[] {
+    if (this.phase === next) return [];
+    this.phase = next;
+    return [{ type: 'phase', phase: next }];
+  }
+}
+
+export function providerError(code: SafeRelayError['code'], retryable: boolean): SafeRelayError {
+  return { code, retryable };
+}
+
+function frameBoundary(value: string): { start: number; end: number } | undefined {
+  const crlf = value.indexOf('\r\n\r\n');
+  const lf = value.indexOf('\n\n');
+  if (crlf < 0 && lf < 0) return undefined;
+  if (crlf >= 0 && (lf < 0 || crlf <= lf)) return { start: crlf, end: crlf + 4 };
+  return { start: lf, end: lf + 2 };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function stringField(value: Record<string, unknown>, name: string, max: number): string | undefined {
+  const field = value[name];
+  if (typeof field !== 'string' || field.length === 0 || field.length > max || !hasSafeTextControls(field)) return undefined;
+  return field;
+}
+
+function safeUsage(response: unknown): { inputTokens?: number; outputTokens?: number; totalTokens?: number } | undefined {
+  if (!isRecord(response) || !isRecord(response.usage)) return undefined;
+  const usage = response.usage;
+  const inputTokens = safeToken(usage.input_tokens);
+  const outputTokens = safeToken(usage.output_tokens);
+  const totalTokens = safeToken(usage.total_tokens);
+  if (inputTokens === undefined && outputTokens === undefined && totalTokens === undefined) return undefined;
+  return {
+    ...(inputTokens === undefined ? {} : { inputTokens }),
+    ...(outputTokens === undefined ? {} : { outputTokens }),
+    ...(totalTokens === undefined ? {} : { totalTokens })
+  };
+}
+
+function safeToken(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 10_000_000 ? value : undefined;
+}
+
+function safeSources(value: unknown): Array<{ title: string; url: string }> {
+  if (!Array.isArray(value)) return [];
+  const sources: Array<{ title: string; url: string }> = [];
+  for (const item of value) {
+    if (!isRecord(item) || typeof item.title !== 'string' || typeof item.url !== 'string' || item.title.length === 0 || item.title.length > 200) continue;
+    try {
+      const url = new URL(item.url);
+      if (url.protocol !== 'https:' || url.username !== '' || url.password !== '' || url.hash !== '') continue;
+      sources.push({ title: item.title, url: url.toString() });
+      if (sources.length === 8) break;
+    } catch {
+      // Invalid provider fields are discarded at the decoder boundary.
+    }
+  }
+  return sources;
+}
+
+function hasSafeTextControls(value: string): boolean {
+  return [...value].every((character) => {
+    const code = character.charCodeAt(0);
+    return code === 9 || code === 10 || code === 13 || (code >= 32 && code !== 127);
+  });
+}

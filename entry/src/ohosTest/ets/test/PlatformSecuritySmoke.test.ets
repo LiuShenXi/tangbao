@@ -82,6 +82,7 @@ export function platformSecuritySmokeSuite(): void {
         modelKind: 'terra',
         baseUrl: 'https://example.com/v1',
         modelId: 'gpt-5.6-terra',
+        displayName: 'Terra',
         effort: 'medium',
         revision: 1,
         credentialOverride: 'test-only-credential'

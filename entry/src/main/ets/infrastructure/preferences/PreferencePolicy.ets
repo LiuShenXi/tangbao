@@ -1,7 +1,7 @@
 import { ModelKind, ReasoningEffort, isReasoningEffort } from '../../domain/model/ModelProfile';
 import { normalizeBaseUrl } from '../../domain/url/UrlPolicy';
 
-export const DEFAULT_SERVICE_BASE_URL = 'https://api.monasapi.cn/v1';
+export const DEFAULT_SERVICE_BASE_URL = 'https://api.monasapi.com/v1';
 
 export interface SavedModelDetails {
   modelId: string;
@@ -14,8 +14,10 @@ export interface AppSettings {
   lastModelKind: ModelKind;
   terraEffort: ReasoningEffort;
   solEffort: ReasoningEffort;
+  grokEffort: ReasoningEffort;
   terra: SavedModelDetails;
   sol: SavedModelDetails;
+  grok: SavedModelDetails;
 }
 
 /** Only non-sensitive settings keys are allowed in Preferences. */
@@ -25,10 +27,13 @@ interface SettingsKeys {
   lastModel: string;
   terraEffort: string;
   solEffort: string;
+  grokEffort: string;
   terraModelId: string;
   terraDisplayName: string;
   solModelId: string;
   solDisplayName: string;
+  grokModelId: string;
+  grokDisplayName: string;
 }
 
 export const SETTINGS_KEYS: SettingsKeys = {
@@ -37,10 +42,13 @@ export const SETTINGS_KEYS: SettingsKeys = {
   lastModel: 'last_model_kind',
   terraEffort: 'terra_effort',
   solEffort: 'sol_effort',
+  grokEffort: 'grok_effort',
   terraModelId: 'terra_model_id',
   terraDisplayName: 'terra_display_name',
   solModelId: 'sol_model_id',
-  solDisplayName: 'sol_display_name'
+  solDisplayName: 'sol_display_name',
+  grokModelId: 'grok_model_id',
+  grokDisplayName: 'grok_display_name'
 };
 
 export interface PreferenceStore {
@@ -87,19 +95,25 @@ export class AppSettingsRepository {
       const lastModelValue = await this.store.getString(SETTINGS_KEYS.lastModel, 'terra');
       const terraEffortValue = await this.store.getString(SETTINGS_KEYS.terraEffort, 'medium');
       const solEffortValue = await this.store.getString(SETTINGS_KEYS.solEffort, 'medium');
+      const grokEffortValue = await this.store.getString(SETTINGS_KEYS.grokEffort, 'medium');
       return {
         baseUrl: baseUrl,
         onboardingComplete: await this.store.getBoolean(SETTINGS_KEYS.onboarding, false),
-        lastModelKind: lastModelValue === 'sol' ? 'sol' : 'terra',
+        lastModelKind: lastModelValue === 'sol' || lastModelValue === 'grok' ? lastModelValue : 'terra',
         terraEffort: toReasoningEffort(terraEffortValue),
         solEffort: toReasoningEffort(solEffortValue),
+        grokEffort: toReasoningEffort(grokEffortValue),
         terra: {
           modelId: await this.store.getString(SETTINGS_KEYS.terraModelId, 'gpt-5.6-terra'),
-          displayName: await this.store.getString(SETTINGS_KEYS.terraDisplayName, 'Terra')
+          displayName: await this.store.getString(SETTINGS_KEYS.terraDisplayName, 'gpt-5.6-terra')
         },
         sol: {
           modelId: await this.store.getString(SETTINGS_KEYS.solModelId, 'gpt-5.6-sol'),
-          displayName: await this.store.getString(SETTINGS_KEYS.solDisplayName, 'Sol')
+          displayName: await this.store.getString(SETTINGS_KEYS.solDisplayName, 'gpt-5.6-sol')
+        },
+        grok: {
+          modelId: await this.store.getString(SETTINGS_KEYS.grokModelId, 'grok-4.5'),
+          displayName: await this.store.getString(SETTINGS_KEYS.grokDisplayName, 'grok-4.5')
         }
       };
     } catch (_) {
@@ -151,7 +165,8 @@ export class AppSettingsRepository {
       throw new PreferencesFailure('invalid_model_metadata');
     }
     await this.persist(async () => {
-      await this.store.putString(modelKind === 'sol' ? SETTINGS_KEYS.solEffort : SETTINGS_KEYS.terraEffort, effort);
+      const key = modelKind === 'sol' ? SETTINGS_KEYS.solEffort : modelKind === 'terra' ? SETTINGS_KEYS.terraEffort : SETTINGS_KEYS.grokEffort;
+      await this.store.putString(key, effort);
     });
   }
 
@@ -165,9 +180,12 @@ export class AppSettingsRepository {
       if (modelKind === 'sol') {
         await this.store.putString(SETTINGS_KEYS.solModelId, safeModelId);
         await this.store.putString(SETTINGS_KEYS.solDisplayName, safeDisplayName);
-      } else {
+      } else if (modelKind === 'terra') {
         await this.store.putString(SETTINGS_KEYS.terraModelId, safeModelId);
         await this.store.putString(SETTINGS_KEYS.terraDisplayName, safeDisplayName);
+      } else {
+        await this.store.putString(SETTINGS_KEYS.grokModelId, safeModelId);
+        await this.store.putString(SETTINGS_KEYS.grokDisplayName, safeDisplayName);
       }
     });
   }

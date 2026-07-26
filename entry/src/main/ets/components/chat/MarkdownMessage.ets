@@ -1,7 +1,9 @@
-import { answerDetails, ChatFailureAction, markdownRenderPlan, canRestartMessage } from '../../application/chat/ChatUiContracts';
+import { answerDetails, ChatFailureAction, markdownRenderPlan, canRestartMessage, hasReasoningSummary } from '../../application/chat/ChatUiContracts';
 import { TangbaoPalette, TangbaoTokens, scaledTextSize } from '../../design/DesignTokens';
 import { ChatMessage } from '../../domain/chat/ChatEntities';
 import { CJMarkdown, MarkdownConfiguration, MarkdownPlugin } from '@cangjie-tpc/markdown_hybrid';
+import { LiveResponseStatus } from './LiveResponseStatus';
+import { ReasoningSummary } from './ReasoningSummary';
 
 /** One answer bubble. The Markdown dependency is intentionally constrained to safe text features. */
 @Component
@@ -18,6 +20,8 @@ export struct MarkdownMessage {
   @Prop reducedMotion: boolean = false;
   @Prop isActive: boolean = false;
   @Prop activeStatus: string = '';
+  /** Relay-approved summary only; raw provider reasoning never reaches ArkUI. */
+  @Prop reasoningSummary: string = '';
   @Prop retryableFailure: boolean = false;
   @Prop failureMessage: string = '';
   @Prop failureAction: ChatFailureAction = 'none';
@@ -89,7 +93,9 @@ export struct MarkdownMessage {
   }
 
   private assistantModelName(): string {
-    return this.message.modelKind === 'sol' ? 'Sol' : 'Terra';
+    if (this.message.modelKind === 'sol') return 'gpt-5.6-sol';
+    if (this.message.modelKind === 'terra') return 'gpt-5.6-terra';
+    return 'grok-4.5';
   }
 
   @Builder
@@ -142,39 +148,6 @@ export struct MarkdownMessage {
       .borderRadius(TangbaoTokens.radius.chip)
       .accessibilityText(accessibilityLabel)
       .onClick(action)
-  }
-
-  @Builder
-  private liveStatus(): void {
-    Row({ space: TangbaoTokens.space.xs }) {
-      Row({ space: 3 }) {
-        Row()
-          .width(6)
-          .height(6)
-          .backgroundColor(this.palette.primary)
-          .borderRadius(TangbaoTokens.radius.pill)
-        Row()
-          .width(6)
-          .height(6)
-          .backgroundColor(this.palette.ribbon)
-          .borderRadius(TangbaoTokens.radius.pill)
-        Row()
-          .width(6)
-          .height(6)
-          .backgroundColor(this.palette.primarySoft)
-          .borderRadius(TangbaoTokens.radius.pill)
-      }
-      .width(24)
-      .justifyContent(FlexAlign.SpaceBetween)
-      .alignItems(VerticalAlign.Center)
-      Text(this.activeStatus)
-        .fontSize(this.textSize(TangbaoTokens.type.caption))
-        .fontColor(this.palette.textSecondary)
-        .maxFontScale(2)
-    }
-    .height(28)
-    .accessibilityText(this.activeStatus)
-    .alignItems(VerticalAlign.Center)
   }
 
   @Builder
@@ -235,7 +208,20 @@ export struct MarkdownMessage {
 
       // Preserve the already-streamed answer above its compact in-progress status.
       if (this.isActive && this.activeStatus.length > 0) {
-        this.liveStatus()
+        LiveResponseStatus({
+          status: this.activeStatus,
+          palette: this.palette,
+          systemFontScale: this.systemFontScale,
+          reducedMotion: this.reducedMotion
+        })
+      }
+
+      if (hasReasoningSummary(this.reasoningSummary)) {
+        ReasoningSummary({
+          summary: this.reasoningSummary,
+          palette: this.palette,
+          systemFontScale: this.systemFontScale
+        })
       }
 
       if (this.failureMessage.length > 0) {

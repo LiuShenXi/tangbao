@@ -10,18 +10,21 @@ export interface TokenUsageSummary extends TokenUsage {
   requestCount: number;
   terra: ModelTokenUsage;
   sol: ModelTokenUsage;
+  grok: ModelTokenUsage;
 }
 
 export function emptyTokenUsageSummary(): TokenUsageSummary {
   const terra = emptyModelTokenUsage('terra');
   const sol = emptyModelTokenUsage('sol');
+  const grok = emptyModelTokenUsage('grok');
   return {
     requestCount: 0,
     inputTokens: 0,
     outputTokens: 0,
     totalTokens: 0,
     terra: terra,
-    sol: sol
+    sol: sol,
+    grok: grok
   };
 }
 
@@ -34,6 +37,7 @@ export function aggregateTokenUsage(messages: Array<ChatMessage>): TokenUsageSum
   const summary = emptyTokenUsageSummary();
   const terra = summary.terra;
   const sol = summary.sol;
+  const grok = summary.grok;
 
   for (let index = 0; index < messages.length; index += 1) {
     const message = messages[index];
@@ -41,17 +45,17 @@ export function aggregateTokenUsage(messages: Array<ChatMessage>): TokenUsageSum
       continue;
     }
 
-    const target = message.modelKind === 'terra' ? terra : sol;
+    const target = message.modelKind === 'terra' ? terra : message.modelKind === 'sol' ? sol : grok;
     target.requestCount += 1;
     target.inputTokens += nonNegative(message.inputTokens);
     target.outputTokens += nonNegative(message.outputTokens);
     target.totalTokens += nonNegative(message.totalTokens);
   }
 
-  summary.requestCount = terra.requestCount + sol.requestCount;
-  summary.inputTokens = terra.inputTokens + sol.inputTokens;
-  summary.outputTokens = terra.outputTokens + sol.outputTokens;
-  summary.totalTokens = terra.totalTokens + sol.totalTokens;
+  summary.requestCount = terra.requestCount + sol.requestCount + grok.requestCount;
+  summary.inputTokens = terra.inputTokens + sol.inputTokens + grok.inputTokens;
+  summary.outputTokens = terra.outputTokens + sol.outputTokens + grok.outputTokens;
+  summary.totalTokens = terra.totalTokens + sol.totalTokens + grok.totalTokens;
   return summary;
 }
 

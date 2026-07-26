@@ -10,9 +10,9 @@ import {
   chatFailureAction,
   chatErrorMessage,
   composerMediaNotice,
+  deliveryStatus,
   displayModel,
   effortLabel,
-  generationStatus,
   modelIsAvailable,
   modelEffortLabel,
   searchFallbackNotice,
@@ -60,7 +60,7 @@ export struct ChatPage {
   @State drawerVisible: boolean = false;
   @State sessions: Array<ChatSession> = [];
   @State currentSessionId: string = '';
-  @State selectedModel: ModelKind = 'terra';
+  @State selectedModel: ModelKind = 'sol';
   @State availableModelKinds: Array<ModelKind> = [];
   @State selectedEffort: ReasoningEffort = 'medium';
   @State requestPhase: RequestPhase = 'idle';
@@ -738,6 +738,32 @@ export struct ChatPage {
           .onClick((): void => { this.runPageAction(this.chooseModelFromPopup('sol')); })
       }
 
+      if (modelIsAvailable(this.availableModelKinds, 'grok')) {
+        Button() {
+        Row({ space: TangbaoTokens.space.sm }) {
+          this.modelSelectionMark('grok')
+          Text(displayModel('grok'))
+            .fontSize(this.textSize(TangbaoTokens.type.caption))
+            .fontColor(this.selectedModel === 'grok' ? this.palette.primary : this.palette.textPrimary)
+            .fontWeight(FontWeight.Medium)
+            .maxFontScale(1.6)
+        }
+        .width('100%')
+        .height('100%')
+        .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
+        .backgroundColor(this.selectedModel === 'grok' ? this.palette.primarySoft : Color.Transparent)
+        .borderRadius(9)
+        .alignItems(VerticalAlign.Center)
+        }
+        .width('100%')
+        .height(TangbaoTokens.control.minimumTouchTarget)
+        .padding(0)
+        .backgroundColor(Color.Transparent)
+        .borderRadius(9)
+        .accessibilityText(displayModel('grok'))
+          .onClick((): void => { this.runPageAction(this.chooseModelFromPopup('grok')); })
+      }
+
       Row()
         .width('100%')
         .height(1)
@@ -1019,7 +1045,9 @@ export struct ChatPage {
           systemFontScale: this.systemFontScale,
           reducedMotion: this.reducedMotion,
           isActive: this.isGenerating() && message.id === this.activeAssistantId,
-          activeStatus: this.isGenerating() && message.id === this.activeAssistantId ? generationStatus(this.requestPhase) : '',
+          activeStatus: this.isGenerating() && message.id === this.activeAssistantId ?
+            deliveryStatus(this.requestPhase, this.viewState.request.deliveryState) : '',
+          reasoningSummary: message.reasoningSummary ?? '',
           retryableFailure: message.id === this.activeAssistantId && this.latestFailureRetryable,
           failureMessage: message.id === this.activeAssistantId && this.hasTerminalRequestFailure() ? this.errorMessage : '',
           failureAction: message.id === this.activeAssistantId && this.hasTerminalRequestFailure() ? this.latestFailureAction : 'none',

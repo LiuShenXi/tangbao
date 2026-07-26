@@ -2,11 +2,14 @@ import {
   ConnectionTestInput,
   ConnectionTestResult,
   OnboardingCommitInput,
+  RelayAuthenticationOutcome,
   SafeConfigurationSnapshot,
   SettingsCommitInput
 } from './ConfigurationContracts';
+import { RelayLoginInput, RelayRegistrationInput } from './ConfigurationContracts';
 import { ChatOrchestrator } from '../chat/ChatOrchestrator';
 import { TokenUsageSummary } from '../../domain/usage/TokenUsagePolicy';
+import { ModelKind } from '../../domain/model/ModelProfile';
 
 /**
  * Page-facing subset of the injected application service. It deliberately has
@@ -18,15 +21,19 @@ export interface ConfigurationPageService {
   loadUsageSummary(): Promise<TokenUsageSummary>;
   test(input: ConnectionTestInput): Promise<ConnectionTestResult>;
   /** Invalidates one model's probe result, or both results when the shared endpoint changes. */
-  invalidateTests(model?: 'terra' | 'sol'): void;
+  invalidateTests(): void;
+  invalidateModelTest(model: ModelKind): void;
   completeOnboarding(input: OnboardingCommitInput): Promise<void>;
   saveSettings(input: SettingsCommitInput): Promise<void>;
-  clearModelCredential(model: 'terra' | 'sol'): Promise<void>;
+  clearModelCredential(model: ModelKind): Promise<void>;
   clearChats(): Promise<void>;
   resetAll(): Promise<void>;
   registerSensitiveDraftClearer(clearer: () => void): number;
   unregisterSensitiveDraftClearer(token: number): void;
   clearSensitiveDrafts(): void;
+  register(input: RelayRegistrationInput): Promise<RelayAuthenticationOutcome>;
+  login(input: RelayLoginInput): Promise<RelayAuthenticationOutcome>;
+  signOut(): Promise<void>;
 }
 
 let pageService: ConfigurationPageService | undefined = undefined;

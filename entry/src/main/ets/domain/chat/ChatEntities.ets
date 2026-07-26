@@ -25,6 +25,8 @@ export interface ChatMessage {
   /** The exact historical provider model identifier used for an assistant response. */
   modelId?: string;
   reasoningEffort?: ReasoningEffort;
+  /** Bounded relay-approved reasoning summary. Raw hidden reasoning is never stored. */
+  reasoningSummary?: string;
   /** Provider usage is absent until a response completes. */
   inputTokens?: number;
   outputTokens?: number;

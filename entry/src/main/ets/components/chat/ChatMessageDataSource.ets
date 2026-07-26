@@ -43,7 +43,8 @@ export class ChatMessageDataSource implements IDataSource {
    * once after terminal status.
    */
   renderKey(message: ChatMessage): string {
-    return message.id + ':' + message.status + ':' + message.updatedAt.toString() + ':' + message.text.length.toString();
+    const summaryLength = message.reasoningSummary === undefined ? 0 : message.reasoningSummary.length;
+    return message.id + ':' + message.status + ':' + message.updatedAt.toString() + ':' + message.text.length.toString() + ':' + summaryLength.toString();
   }
 
   snapshot(): Array<ChatMessage> {

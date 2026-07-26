@@ -1,5 +1,5 @@
-/** The two model families supported by the first release. */
-export type ModelKind = 'terra' | 'sol';
+/** Internal profile keys. User-facing labels always come from the model catalog. */
+export type ModelKind = 'sol' | 'terra' | 'grok';
 
 /**
  * This intentionally excludes low, max, and ultra. The value is used both by
@@ -16,6 +16,15 @@ export interface ModelProfile {
   supportsVision: boolean;
   supportsWebSearch: boolean;
   supportedEfforts: Array<ReasoningEffort>;
+  /** Server-issued safe profile revision used to bind an idempotent relay job. */
+  relayProfileRevision?: number;
+}
+
+export interface DefaultModelDefinition {
+  kind: ModelKind;
+  modelId: string;
+  baseUrl: string;
+  keyAlias: string;
 }
 
 export interface ModelSelection {
@@ -24,31 +33,53 @@ export interface ModelSelection {
 }
 
 export const REASONING_EFFORTS: Array<ReasoningEffort> = ['medium', 'high', 'xhigh'];
+export const DEFAULT_MODEL_BASE_URL = 'https://api.monasapi.com/v1';
 
-export const TERRA_MODEL_PROFILE: ModelProfile = {
-  kind: 'terra',
-  modelId: 'gpt-5.6-terra',
-  displayName: 'Terra · 日常',
-  keyAlias: 'tangbao.api_key.terra',
-  supportsVision: true,
-  supportsWebSearch: true,
-  supportedEfforts: ['medium', 'high', 'xhigh']
-};
+/**
+ * Single source of truth for bundled models. Adding a model means adding one
+ * entry here; configuration and chat labels use the actual model identifier,
+ * never a product-family nickname such as "Terra" or "Sol".
+ */
+export const DEFAULT_MODEL_CATALOG: Array<DefaultModelDefinition> = [
+  { kind: 'sol', modelId: 'gpt-5.6-sol', baseUrl: DEFAULT_MODEL_BASE_URL, keyAlias: 'tangbao.api_key.gpt-5.6-sol' },
+  { kind: 'terra', modelId: 'gpt-5.6-terra', baseUrl: DEFAULT_MODEL_BASE_URL, keyAlias: 'tangbao.api_key.gpt-5.6-terra' },
+  { kind: 'grok', modelId: 'grok-4.5', baseUrl: DEFAULT_MODEL_BASE_URL, keyAlias: 'tangbao.api_key.grok-4.5' }
+];
 
-export const SOL_MODEL_PROFILE: ModelProfile = {
-  kind: 'sol',
-  modelId: 'gpt-5.6-sol',
-  displayName: 'Sol · 强力',
-  keyAlias: 'tangbao.api_key.sol',
-  supportsVision: true,
-  supportsWebSearch: true,
-  supportedEfforts: ['medium', 'high', 'xhigh']
-};
+export const DEFAULT_MODEL_PROFILES: Array<ModelProfile> = [
+  profileFromDefinition(DEFAULT_MODEL_CATALOG[0]),
+  profileFromDefinition(DEFAULT_MODEL_CATALOG[1]),
+  profileFromDefinition(DEFAULT_MODEL_CATALOG[2])
+];
 
-export const DEFAULT_MODEL_PROFILES: Array<ModelProfile> = [TERRA_MODEL_PROFILE, SOL_MODEL_PROFILE];
+/** Compatibility exports for non-UI callers; labels remain the model IDs. */
+export const SOL_MODEL_PROFILE: ModelProfile = DEFAULT_MODEL_PROFILES[0];
+export const TERRA_MODEL_PROFILE: ModelProfile = DEFAULT_MODEL_PROFILES[1];
+export const GROK_MODEL_PROFILE: ModelProfile = DEFAULT_MODEL_PROFILES[2];
 
 export function isReasoningEffort(value: string): boolean {
   return value === 'medium' || value === 'high' || value === 'xhigh';
+}
+
+export function isModelKind(value: string): boolean {
+  return value === 'sol' || value === 'terra' || value === 'grok';
+}
+
+export function defaultModelDefinition(kind: ModelKind): DefaultModelDefinition {
+  for (let index = 0; index < DEFAULT_MODEL_CATALOG.length; index += 1) {
+    if (DEFAULT_MODEL_CATALOG[index].kind === kind) {
+      return DEFAULT_MODEL_CATALOG[index];
+    }
+  }
+  return DEFAULT_MODEL_CATALOG[0];
+}
+
+export function defaultModelProfile(kind: ModelKind): ModelProfile {
+  return profileFromDefinition(defaultModelDefinition(kind));
+}
+
+export function displayModelName(kind: ModelKind | undefined): string {
+  return kind === undefined ? '' : defaultModelDefinition(kind).modelId;
 }
 
 export function findModelProfile(profiles: Array<ModelProfile>, kind: ModelKind): ModelProfile | undefined {
@@ -60,18 +91,12 @@ export function findModelProfile(profiles: Array<ModelProfile>, kind: ModelKind)
   return undefined;
 }
 
-/**
- * Resolves both the model and the key alias through the same profile. This is
- * the contract that prevents a Sol request from using a Terra credential.
- */
+/** Resolves both the model and its key alias through the same profile. */
 export function selectModel(profile: ModelProfile, effort: ReasoningEffort): ModelSelection | undefined {
   if (!supportsReasoningEffort(profile, effort)) {
     return undefined;
   }
-  return {
-    profile: profile,
-    effort: effort
-  };
+  return { profile: profile, effort: effort };
 }
 
 export function resolveModelSelection(
@@ -80,17 +105,21 @@ export function resolveModelSelection(
   effort: ReasoningEffort
 ): ModelSelection | undefined {
   const profile = findModelProfile(profiles, kind);
-  if (profile === undefined) {
-    return undefined;
-  }
-  return selectModel(profile, effort);
+  return profile === undefined ? undefined : selectModel(profile, effort);
 }
 
 export function supportsReasoningEffort(profile: ModelProfile, effort: ReasoningEffort): boolean {
-  for (let index = 0; index < profile.supportedEfforts.length; index += 1) {
-    if (profile.supportedEfforts[index] === effort) {
-      return true;
-    }
-  }
-  return false;
+  return profile.supportedEfforts.indexOf(effort) >= 0;
+}
+
+function profileFromDefinition(definition: DefaultModelDefinition): ModelProfile {
+  return {
+    kind: definition.kind,
+    modelId: definition.modelId,
+    displayName: definition.modelId,
+    keyAlias: definition.keyAlias,
+    supportsVision: true,
+    supportsWebSearch: true,
+    supportedEfforts: ['medium', 'high', 'xhigh']
+  };
 }

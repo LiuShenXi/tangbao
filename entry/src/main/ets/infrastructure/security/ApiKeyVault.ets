@@ -4,6 +4,7 @@ import {
   AssetRecord,
   AssetStoreGateway,
   AssetVaultService,
+  RefreshCredentialVaultService,
   Utf8Codec
 } from './AssetVaultPolicy';
 
@@ -80,6 +81,13 @@ class HarmonyUtf8Codec implements Utf8Codec {
 
 /** The concrete secure-store implementation used by the application container. */
 export class ApiKeyVault extends AssetVaultService {
+  constructor() {
+    super(new HarmonyAssetStoreGateway(), new HarmonyUtf8Codec());
+  }
+}
+
+/** Native secure-store adapter for the opaque relay refresh credential. */
+export class RefreshTokenVault extends RefreshCredentialVaultService {
   constructor() {
     super(new HarmonyAssetStoreGateway(), new HarmonyUtf8Codec());
   }

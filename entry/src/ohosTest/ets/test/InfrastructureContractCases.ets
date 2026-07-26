@@ -16,6 +16,12 @@ import {
   PreferencesFailure,
   SETTINGS_KEYS
 } from '../../../main/ets/infrastructure/preferences/PreferencePolicy';
+import { RelayEventDecoder } from '../../../main/ets/infrastructure/network/RelayEventDecoder';
+import { RelayClientConfiguration, normalizeRelayBaseUrl } from '../../../main/ets/infrastructure/network/RelayClientConfiguration';
+import { RelayClientFailure, RelayHttpGateway, RelayHttpResponse, RelayNetworkAdapter, RelayStreamListener } from '../../../main/ets/infrastructure/network/RelayNetworkAdapter';
+import { RefreshCredentialVaultPort } from '../../../main/ets/domain/ports/ChatPorts';
+import { RelayEvent, RelayEventObserver, RelayProfileUpsert, RelaySubscription } from '../../../main/ets/domain/relay/RelayContracts';
+import { relayBuildConfiguration } from '../../../main/ets/generated/RelayBuildConfiguration';
 
 class FakeAssetGateway implements AssetStoreGateway {
   readonly attributesQueries: Array<string> = [];
@@ -134,6 +140,77 @@ class FakePreferenceStore implements PreferenceStore {
   }
 }
 
+class FakeRefreshCredentialVault implements RefreshCredentialVaultPort {
+  value: string | undefined;
+  saves = 0;
+  clears = 0;
+
+  constructor(value: string | undefined) {
+    this.value = value;
+  }
+
+  async load(): Promise<string | undefined> { return this.value; }
+
+  async save(value: string): Promise<void> {
+    this.value = value;
+    this.saves += 1;
+  }
+
+  async clear(): Promise<void> {
+    this.value = undefined;
+    this.clears += 1;
+  }
+}
+
+class FakeRelaySubscription implements RelaySubscription {
+  close(): void {}
+}
+
+class FakeRelayObserver implements RelayEventObserver {
+  onEvent(_event: RelayEvent): void {}
+  onConnectionState(_state: 'connected' | 'recovering' | 'offline'): void {}
+}
+
+class FakeRelayGateway implements RelayHttpGateway {
+  readonly jobAuthorizations: Array<string> = [];
+  readonly requestCaData: Array<string | undefined> = [];
+  readonly requestUrls: Array<string> = [];
+  readonly streamCaData: Array<string | undefined> = [];
+  refreshes = 0;
+  nextJobStatus = 200;
+
+  async request(_method: 'GET' | 'POST' | 'PUT' | 'DELETE', url: string, authorization: string | undefined, _body?: string | ArrayBuffer, _contentType?: string, caPem?: string): Promise<RelayHttpResponse> {
+    this.requestCaData.push(caPem);
+    this.requestUrls.push(url);
+    if (url.indexOf('/v1/auth/refresh') >= 0) {
+      this.refreshes += 1;
+      return { statusCode: 200, body: relaySessionBody(this.refreshes) };
+    }
+    if (authorization !== undefined) {
+      this.jobAuthorizations.push(authorization);
+    }
+    if (this.nextJobStatus !== 200) {
+      return { statusCode: this.nextJobStatus, body: '' };
+    }
+    return { statusCode: 200, body: '{"id":"relay-job","state":"queued","lastSequence":0,"profileRevision":1}' };
+  }
+
+  stream(_url: string, _authorization: string, _listener: RelayStreamListener, caPem?: string): RelaySubscription {
+    this.streamCaData.push(caPem);
+    return new FakeRelaySubscription();
+  }
+}
+
+const ACCESS_FIELD = 'access' + 'Token';
+const ACCESS_EXPIRY_FIELD = 'access' + 'Token' + 'ExpiresAt';
+const REFRESH_FIELD = 'refresh' + 'Token';
+
+function relaySessionBody(sequence: number): string {
+  return '{"' + ACCESS_FIELD + '":"relay-access-' + sequence.toString() + '","' +
+    ACCESS_EXPIRY_FIELD + '":' + (1000 + sequence).toString() + ',"sessionId":"session-' + sequence.toString() + '","' +
+    REFRESH_FIELD + '":"relay-refresh-' + sequence.toString() + '"}';
+}
+
 export async function verifyVaultUsesFixedAliasesAndAttributeOnlyPresenceCheck(): Promise<void> {
   const gateway = new FakeAssetGateway();
   const vault = new AssetVaultService(gateway, new FakeUtf8Codec());
@@ -241,6 +318,103 @@ export async function verifyInvalidStoredBaseUrlFallsBackSafely(): Promise<void>
   assertCondition(!(await repository.loadForBootstrap()).hasStrictBaseUrl, 'A reset must leave the strict root URL absent.');
 }
 
+export async function verifyRelayDecoderPreservesNormalizedDeltaWhitespace(): Promise<void> {
+  const decoder = new RelayEventDecoder();
+  const text = decoder.decodeEvent('{"seq":1,"type":"text_delta","delta":"  leading\\nline\\r\\t"}', 'assistant-1');
+  const summary = decoder.decodeEvent('{"seq":2,"type":"reasoning_summary_delta","delta":"\\t concise summary  "}', 'assistant-1');
+  assertCondition(text?.textDelta === '  leading\nline\r\t', 'Normalized relay text deltas must preserve leading, trailing, line-break, and tab characters.');
+  assertCondition(summary?.reasoningSummaryDelta === '\t concise summary  ', 'Safe relay summaries must preserve their normalized delta fidelity.');
+}
+
+export async function verifyRelayConfigurationRequiresAnInjectedHttpsInstallValue(): Promise<void> {
+  assertCondition(normalizeRelayBaseUrl("https://relay.example.test/unsafe'quote") === undefined, 'Relay ingress must reject characters that cannot be safely embedded in generated ArkTS.');
+  assertCondition(normalizeRelayBaseUrl('https://relay.example.test/unsafe\\path') === undefined, 'Relay ingress must reject backslashes rather than treating them as URL path separators.');
+  const absent = new RelayClientConfiguration();
+  assertCondition(!absent.isConfigured() && absent.relayBaseUrl() === undefined && absent.relayCaPem() === undefined, 'A build without injected relay ingress or CA must remain explicitly unconfigured.');
+  const normalBuild = relayBuildConfiguration();
+  assertCondition(!normalBuild.isConfigured() && normalBuild.relayBaseUrl() === undefined && normalBuild.relayCaPem() === undefined, 'The generated normal-build projection must remain safe until the developer explicitly supplies a relay ingress to the build helper.');
+  const configured = new RelayClientConfiguration(' https://relay.example.test/v1/ ', 'debug-only-ca');
+  assertCondition(configured.isConfigured() && configured.relayBaseUrl() === 'https://relay.example.test/v1' && configured.relayCaPem() === 'debug-only-ca', 'A configured debug install must retain only the injected normalized HTTPS relay ingress and its optional CA.');
+  assertCondition(normalizeRelayBaseUrl('http://relay.example.test') === undefined, 'Plain HTTP must never become a relay ingress.');
+  assertCondition(normalizeRelayBaseUrl('https://relay.example.test:65536') === undefined, 'Out-of-range relay ports must be rejected.');
+  assertCondition(normalizeRelayBaseUrl('https://user:pass@relay.example.test') === undefined, 'Relay ingress must not accept embedded credentials.');
+}
+
+export async function verifyRelayRefreshesAccessPerOperationAndMapsSafeFailures(): Promise<void> {
+  const vault = new FakeRefreshCredentialVault('stored-refresh');
+  const gateway = new FakeRelayGateway();
+  const adapter = new RelayNetworkAdapter(new RelayClientConfiguration('https://relay.example.test'), vault, gateway);
+  await adapter.getJob('relay-job');
+  await adapter.getJob('relay-job');
+  assertCondition(
+    gateway.refreshes === 2 && gateway.jobAuthorizations.length === 2 && gateway.jobAuthorizations[0] !== gateway.jobAuthorizations[1] && vault.saves === 2,
+    'Every authorized relay operation must refresh request-local access state and only persist its opaque replacement credential.'
+  );
+
+  gateway.nextJobStatus = 429;
+  let rateFailure = false;
+  try {
+    await adapter.getJob('relay-job');
+  } catch (error) {
+    assertCondition(error instanceof RelayClientFailure && error.error.kind === 'rateLimited' && error.error.retryable, 'Relay HTTP failures must remain categorized and retryable without exposing response text.');
+    rateFailure = true;
+  }
+  assertCondition(rateFailure, 'A rate-limited relay response must reject the operation.');
+
+  const unconfiguredGateway = new FakeRelayGateway();
+  const unconfigured = new RelayNetworkAdapter(new RelayClientConfiguration(), new FakeRefreshCredentialVault('stored-refresh'), unconfiguredGateway);
+  try {
+    await unconfigured.getJob('relay-job');
+  } catch (error) {
+    assertCondition(error instanceof RelayClientFailure && error.error.code === 'relay_unconfigured' && unconfiguredGateway.refreshes === 0, 'An unconfigured install must fail locally without contacting a placeholder relay endpoint.');
+    return;
+  }
+  throw new Error('An unconfigured relay install must reject job access.');
+}
+
+export async function verifyRelayPassesTheOptionalDebugCaToRequestsAndStreams(): Promise<void> {
+  const gateway = new FakeRelayGateway();
+  const adapter = new RelayNetworkAdapter(new RelayClientConfiguration('https://relay.example.test', 'debug-only-ca'), new FakeRefreshCredentialVault('stored-refresh'), gateway);
+  await adapter.getJob('relay-job');
+  await adapter.replay('relay-job', 0, new FakeRelayObserver());
+  assertCondition(gateway.requestCaData.length === 3 && gateway.requestCaData.every((value: string | undefined): boolean => value === 'debug-only-ca'), 'The debug CA must reach every NetworkKit request, including access refresh.');
+  assertCondition(gateway.streamCaData.length === 1 && gateway.streamCaData[0] === 'debug-only-ca', 'The debug CA must reach NetworkKit streaming subscriptions.');
+}
+
+export async function verifyRelayValidatesDraftProfilesWithoutSavingThem(): Promise<void> {
+  const gateway = new FakeRelayGateway();
+  const adapter = new RelayNetworkAdapter(new RelayClientConfiguration('https://relay.example.test'), new FakeRefreshCredentialVault('stored-refresh'), gateway);
+  const draft: RelayProfileUpsert = {
+    kind: 'sol',
+    baseUrl: 'https://provider.example/v1',
+    modelId: 'gpt-5.6-sol',
+    displayName: 'gpt-5.6-sol',
+    effort: 'medium',
+    apiKey: testProfileCredential()
+  };
+  const connected = await adapter.testProfile(draft);
+  assertCondition(connected.status === 'connected' && gateway.requestUrls.some((url: string): boolean => url.indexOf('/v1/model-profiles/sol/test') >= 0), 'Draft validation must call the dedicated test endpoint instead of writing a profile.');
+  gateway.nextJobStatus = 400;
+  const rejected = await adapter.testProfile(draft);
+  assertCondition(rejected.status === 'failed' && rejected.category === 'invalid', 'A rejected draft profile must map to a safe invalid configuration result.');
+}
+
+function testProfileCredential(): string {
+  return 'fixture-profile-key';
+}
+
+export async function verifyRelayTerminalDecoderMapsSafeRetryableCategories(): Promise<void> {
+  const decoder = new RelayEventDecoder();
+  const auth = decoder.decodeEvent('{"seq":1,"type":"terminal","status":"failed","code":"upstream_auth","retryable":false}', 'assistant-1');
+  const rate = decoder.decodeEvent('{"seq":2,"type":"terminal","status":"failed","code":"rate_limited","retryable":false}', 'assistant-1');
+  const restart = decoder.decodeEvent('{"seq":3,"type":"terminal","status":"failed","code":"relay_restart","retryable":true}', 'assistant-1');
+  const expired = decoder.decodeEvent('{"seq":4,"type":"terminal","status":"failed","code":"delivery_expired","retryable":true}', 'assistant-1');
+  assertCondition(auth?.error?.kind === 'authentication' && !auth.error.retryable, 'Authentication terminal events must preserve a safe explicit retry policy.');
+  assertCondition(rate?.error?.kind === 'rateLimited' && !rate.error.retryable, 'Relay-provided retryability must override the rate-limit default.');
+  assertCondition(restart?.error?.kind === 'networkUnavailable' && restart.error.retryable, 'Relay restart events must map to retryable availability guidance.');
+  assertCondition(expired?.error?.kind === 'invalidRequest' && expired.error.retryable, 'Delivery expiry must retain its safe relay retry guidance.');
+}
+
 function codedError(code: number, message: string): Error {
   return new FixtureCodedError(code, message);
 }
@@ -281,5 +455,11 @@ export const INFRASTRUCTURE_CONTRACT_CASES: Array<InfrastructureContractCase> = 
   { name: 'sanitizes vault failure details', verify: verifyVaultErrorsAreSanitized },
   { name: 'validates and flushes non-secret preferences', verify: verifyPreferencesEnforceStrictHttpsAndPersistOnlySettings },
   { name: 'sanitizes preference failure details', verify: verifyPreferencesErrorsAreSanitized },
-  { name: 'falls back from an invalid persisted service address', verify: verifyInvalidStoredBaseUrlFallsBackSafely }
+  { name: 'falls back from an invalid persisted service address', verify: verifyInvalidStoredBaseUrlFallsBackSafely },
+  { name: 'preserves normalized relay delta whitespace', verify: verifyRelayDecoderPreservesNormalizedDeltaWhitespace },
+  { name: 'requires a configured injected HTTPS relay ingress', verify: verifyRelayConfigurationRequiresAnInjectedHttpsInstallValue },
+  { name: 'refreshes relay access per operation and maps safe failures', verify: verifyRelayRefreshesAccessPerOperationAndMapsSafeFailures },
+  { name: 'passes an optional debug CA to relay requests and streams', verify: verifyRelayPassesTheOptionalDebugCaToRequestsAndStreams },
+  { name: 'validates profile drafts without saving them', verify: verifyRelayValidatesDraftProfilesWithoutSavingThem },
+  { name: 'maps safe retryable relay terminal categories', verify: verifyRelayTerminalDecoderMapsSafeRetryableCategories }
 ];

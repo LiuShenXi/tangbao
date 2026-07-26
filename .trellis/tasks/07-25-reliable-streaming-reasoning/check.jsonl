@@ -1,0 +1,9 @@
+{"file":".trellis/spec/backend/responses-streaming.md","reason":"Check normalized relay events retain the supported Responses completion and search/source behavior without raw-frame leakage."}
+{"file":".trellis/spec/backend/database-guidelines.md","reason":"Check additive local schema migration, transactional cursor application, and terminal durability before acknowledgement."}
+{"file":".trellis/spec/backend/secure-configuration.md","reason":"Check that no client snapshot, local database row, or active request path exposes or reuses a legacy API key."}
+{"file":".trellis/spec/backend/error-handling.md","reason":"Check all relay/provider/auth errors are typed and safe, including replay and cancellation boundaries."}
+{"file":".trellis/spec/backend/logging-guidelines.md","reason":"Run secret and content leak checks across relay and HarmonyOS code, tests, and release outputs."}
+{"file":".trellis/spec/frontend/component-guidelines.md","reason":"Check reasoning-summary/status UI, active-chat controls, reduced motion, accessibility, and stable last-row rendering."}
+{"file":".trellis/spec/frontend/type-safety.md","reason":"Check ArkTS relay contracts, component props, and platform-boundary types stay explicit and narrow."}
+{"file":".trellis/spec/frontend/quality-guidelines.md","reason":"Run required contract, production build, emulator, and physical-device validation for lifecycle and UI changes."}
+{"file":".trellis/tasks/07-25-reliable-streaming-reasoning/research/transport-resilience.md","reason":"Use the documented background/process-death limitations to verify no client-only guarantee is claimed."}

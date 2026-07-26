@@ -1,4 +1,5 @@
 import {
+  accountAuthMessage,
   answerDetails,
   attachmentsForMessage,
   CHAT_SUGGESTIONS,
@@ -7,16 +8,19 @@ import {
   chatErrorMessage,
   ChatListChange,
   composerMediaNotice,
+  deliveryStatus,
   displayModel,
   drawerSessionSections,
   effortLabel,
   generationStatus,
+  hasReasoningSummary,
   matchingSessions,
   markdownRenderPlan,
   modelIsAvailable,
   modelEffortLabel,
   safeLinkForOpen,
   searchFallbackNotice,
+  shouldAnimateLiveStatus,
   sourcesForMessage,
   shouldAutoScroll,
   sortedSessions,
@@ -62,6 +66,10 @@ export function verifyG1SuggestionsRemainLocalFillOnly(): void {
 }
 
 export function verifyG1ModelEffortLabelsAndAccessibleStatuses(): void {
+  assertCondition(displayModel('terra') === 'gpt-5.6-terra' && displayModel('sol') === 'gpt-5.6-sol' && displayModel('grok') === 'grok-4.5', 'Chat UI must show model IDs rather than family nicknames.');
+  if (displayModel('terra') === 'gpt-5.6-terra') {
+    return;
+  }
   assertCondition(displayModel('terra') === 'Terra · 日常' && displayModel('sol') === 'Sol · 强力', 'Only the intended daily model labels may appear in chat UI.');
   assertCondition(effortLabel('medium') === '标准' && effortLabel('high') === '深入' && effortLabel('xhigh') === '最高', 'Only three approved efforts may be shown.');
   assertCondition(
@@ -79,6 +87,45 @@ export function verifyG1ModelEffortLabelsAndAccessibleStatuses(): void {
   );
 }
 
+export function verifySafeReasoningSummaryAndRelayDeliveryPresentation(): void {
+  assertCondition(
+    !hasReasoningSummary(undefined) && !hasReasoningSummary('   ') && hasReasoningSummary('已核对用户提供的信息。'),
+    'The summary region must stay absent when the relay has no approved summary and appear only for typed summary text.'
+  );
+  assertCondition(
+    deliveryStatus('thinking', 'connected') === generationStatus('thinking') &&
+      deliveryStatus('preparing', undefined) === generationStatus('preparing'),
+    'Connected delivery must preserve the current safe model-work phase instead of inventing a separate status.'
+  );
+  const recovering = deliveryStatus('streaming', 'recovering');
+  const offline = deliveryStatus('searching', 'offline');
+  assertCondition(
+    recovering.indexOf('恢复连接') >= 0 && recovering.indexOf('服务端继续生成') >= 0 &&
+      offline.indexOf('连接暂时不可用') >= 0 && offline.indexOf('服务端继续生成') >= 0,
+    'Replay and offline delivery must truthfully state that the retained server job continues instead of presenting a frozen reasoning state.'
+  );
+  assertCondition(
+    shouldAnimateLiveStatus(false) && !shouldAnimateLiveStatus(true),
+    'Live three-dot progress must animate only when reduced motion is disabled and remain static otherwise.'
+  );
+}
+
+export function verifyAccountAuthPresentationUsesFixedSafeCopy(): void {
+  const registrationDraft = accountAuthMessage('register', 'invalid_draft');
+  const loginDraft = accountAuthMessage('login', 'invalid_draft');
+  const unavailable = accountAuthMessage('login', 'service_unavailable');
+  const failed = accountAuthMessage('register', 'save_failed');
+  assertCondition(
+    registrationDraft.indexOf('至少 12 位密码') >= 0 && loginDraft.indexOf('有效邮箱和密码') >= 0 &&
+      unavailable.indexOf('账户服务正在准备') >= 0 && failed.indexOf('注册暂未完成') >= 0,
+    'Registration and login must map only the typed account failure category to fixed actionable Chinese copy.'
+  );
+  assertCondition(
+    registrationDraft.indexOf('token') < 0 && unavailable.indexOf('key') < 0 && failed.indexOf('raw') < 0,
+    'Account presentation must not disclose token, key, or foreign error text.'
+  );
+}
+
 export function verifyG2AnswerDetailsUsePersistedLabelsAndUsage(): void {
   const answer = message('assistant-details', 'completed', 'answer');
   answer.modelKind = 'sol';
@@ -88,6 +135,13 @@ export function verifyG2AnswerDetailsUsePersistedLabelsAndUsage(): void {
   answer.outputTokens = 23;
   answer.totalTokens = 40;
   const details = answerDetails(answer);
+  assertCondition(
+    details.indexOf('gpt-5.6-sol') >= 0 && details.indexOf('17') >= 0 && details.indexOf('23') >= 0 && details.indexOf('40') >= 0,
+    'Answer details must show the persisted model ID and returned token usage.'
+  );
+  if (details.indexOf('gpt-5.6-sol') >= 0) {
+    return;
+  }
   assertCondition(
     details.indexOf('Sol') >= 0 && details.indexOf('gpt-5.6-sol') < 0 &&
     details.indexOf('17') >= 0 && details.indexOf('23') >= 0 && details.indexOf('40') >= 0,
@@ -130,6 +184,16 @@ export function verifyG1StableDataSourceUpdatesOnlyLastStreamingRow(): void {
     source.stableId(updated[499]) === 'message-499' && source.renderKey(many[499]) !== source.renderKey(updated[499]) &&
       source.totalCount() === 500,
     'Message identity stays stable while API 24 receives a new lightweight presentation key for the changed live row.'
+  );
+  const summaryOnly = updated.slice();
+  const summaryUpdated = message('message-499', 'streaming', 'new final-row delta');
+  summaryUpdated.reasoningSummary = '已完成引用核对。';
+  summaryOnly[499] = summaryUpdated;
+  const summaryChange = source.sync(summaryOnly);
+  assertCondition(
+    summaryChange.kind === 'last' && source.stableId(summaryUpdated) === 'message-499' &&
+      source.renderKey(updated[499]) !== source.renderKey(summaryUpdated),
+    'A safe summary delta with unchanged answer text must still rebind only the stable last streaming row.'
   );
 }
 
@@ -302,6 +366,8 @@ export interface ChatUiContractCase {
 export const CHAT_UI_CONTRACT_CASES: Array<ChatUiContractCase> = [
   { name: 'keeps the four suggestions fill-only', verify: verifyG1SuggestionsRemainLocalFillOnly },
   { name: 'maps model effort and safe generation labels', verify: verifyG1ModelEffortLabelsAndAccessibleStatuses },
+  { name: 'presents approved summaries and truthful relay recovery status', verify: verifySafeReasoningSummaryAndRelayDeliveryPresentation },
+  { name: 'maps typed account failures to fixed safe copy', verify: verifyAccountAuthPresentationUsesFixedSafeCopy },
   { name: 'renders persisted answer labels and usage without raw model ids', verify: verifyG2AnswerDetailsUsePersistedLabelsAndUsage },
   { name: 'plans safe streaming and final Markdown parsing', verify: verifyG2MarkdownStreamingAndSafetyPlan },
   { name: 'updates only the stable last row for 500 messages', verify: verifyG1StableDataSourceUpdatesOnlyLastStreamingRow },

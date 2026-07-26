@@ -16,6 +16,7 @@ local.properties.*
 *.local.json5
 **/build-profile.local.json5
 **/signing-config.local.json5
+entry/src/main/ets/generated/RelayBuildConfiguration.ets
 *.hilog
 *.log
 logs/

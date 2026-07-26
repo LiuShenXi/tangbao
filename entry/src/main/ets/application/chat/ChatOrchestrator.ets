@@ -6,14 +6,13 @@ import { ModelKind, ModelSelection, ReasoningEffort, resolveModelSelection } fro
 import {
   ChatRepositoryPort,
   AttachmentRequestImagePort,
-  ChatRequestContract,
   ChatRuntimeLifecyclePort,
   ChatRuntimeSettings,
   ChatRuntimeSettingsPort,
-  RequestCancellation,
-  ResponseStreamObserver,
-  ResponsesNetworkPort
+  RelayChatPort,
+  RequestImageData
 } from '../../domain/ports/ChatPorts';
+import { RelayEvent, RelayEventObserver, RelayHistoryTurn, RelayJobBinding, RelaySubmissionCandidate, RelaySubscription } from '../../domain/relay/RelayContracts';
 import { initialRequestState, RequestAction, RequestState } from '../../domain/request/RequestState';
 import { DraftCheckpointController } from '../../infrastructure/persistence/DraftCheckpointController';
 import { PersistenceFailure } from '../../infrastructure/persistence/PersistenceContracts';
@@ -79,7 +78,6 @@ export interface ChatMediaComposer {
 interface ActiveRun {
   id: string;
   ownerId: string;
-  baseUrl: string;
   session: ChatSession;
   user: ChatMessage;
   assistant: ChatMessage;
@@ -90,14 +88,16 @@ interface ActiveRun {
   sources: Array<SearchSource>;
   activities: Array<ToolActivity>;
   usage?: TokenUsage;
-  cancellation?: RequestCancellation;
+  clientTurnId: string;
+  binding?: RelayJobBinding;
+  subscription?: RelaySubscription;
   webSearchEnabled: boolean;
   searchFallbackUsed: boolean;
   acceptingEvents: boolean;
   finishing: boolean;
 }
 
-class ActiveRunObserver implements ResponseStreamObserver {
+class ActiveRunObserver implements RelayEventObserver {
   private readonly orchestrator: ChatOrchestrator;
   private readonly run: ActiveRun;
 
@@ -106,8 +106,12 @@ class ActiveRunObserver implements ResponseStreamObserver {
     this.run = run;
   }
 
-  onEvent(event: ResponseStreamEvent): void {
-    this.orchestrator.acceptTransportEvent(this.run, event);
+  onEvent(event: RelayEvent): void {
+    this.orchestrator.acceptRelayEvent(this.run, event);
+  }
+
+  onConnectionState(state: 'connected' | 'recovering' | 'offline'): void {
+    this.orchestrator.acceptRelayConnectionState(this.run, state);
   }
 }
 
@@ -151,7 +155,7 @@ export class SystemChatUiScheduler implements ChatUiScheduler {
  */
 export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
   private readonly repository: ChatRepositoryPort;
-  private readonly network: ResponsesNetworkPort;
+  private readonly relay: RelayChatPort;
   private readonly settings: ChatRuntimeSettingsPort;
   private readonly checkpoints: DraftCheckpointController;
   private readonly ids: ChatIdGenerator;
@@ -164,6 +168,8 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
   private activeRun: ActiveRun | undefined = undefined;
   private eventTail: Promise<void> = Promise.resolve();
   private commandTail: Promise<void> = Promise.resolve();
+  /** Startup, foreground, and future network restoration share one recovery sequence. */
+  private recoveryTail: Promise<void> = Promise.resolve();
   private readonly subscribers: Map<number, (state: ChatViewState) => void> = new Map<number, (state: ChatViewState) => void>();
   private nextSubscriberId = 1;
   private pendingUiUpdate: ScheduledChatUiUpdate | undefined = undefined;
@@ -172,7 +178,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
 
   constructor(
     repository: ChatRepositoryPort,
-    network: ResponsesNetworkPort,
+    relay: RelayChatPort,
     settings: ChatRuntimeSettingsPort,
     checkpoints: DraftCheckpointController,
     media: ChatMediaComposer | undefined = undefined,
@@ -181,7 +187,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
     uiScheduler: ChatUiScheduler = new SystemChatUiScheduler()
   ) {
     this.repository = repository;
-    this.network = network;
+    this.relay = relay;
     this.settings = settings;
     this.checkpoints = checkpoints;
     this.media = media;
@@ -402,7 +408,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         const persistedAttachments = existing === undefined ? [] : await this.loadMessageAttachments(persistedMessages);
         const user = userMessage(this.ids.next(), session.id, input.text, now);
         const assistant = streamingAssistant(this.ids.next(), session.id, selection, now);
-        const ownerId = this.ids.next();
+        const clientTurnId = this.ids.next();
         const history = selectRecentConversationTurns(persistedMessages);
         if (hasDraftAttachments) {
           if (this.media === undefined || this.draftSessionId !== session.id) {
@@ -412,12 +418,12 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
           finalized = this.media.draft.finalize(user.id);
         }
         const attachments = finalized === undefined ? [] : finalized.attachments;
-        await this.repository.createStreamingTurn(session, user, assistant, attachments, ownerId);
+        await this.repository.createRelayTurn(session, user, assistant, attachments, clientTurnId, relayRevision(selection));
         if (finalized !== undefined) {
           this.draftSessionId = undefined;
         }
         const run = makeRun(
-          this.ids.next(), ownerId, settings.baseUrl, session, user, assistant, selection, history, attachments,
+          this.ids.next(), clientTurnId, session, user, assistant, selection, history, attachments,
           this.webSearchEnabledFor(selection.profile.kind)
         );
         if (!run.webSearchEnabled) {
@@ -437,7 +443,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
           contextTruncated: history.length < persistedMessages.length
         };
         this.publish(true);
-        void this.beginNetwork(run);
+        void this.beginRelay(run);
         return true;
       } catch (error) {
         if (finalized !== undefined && this.media !== undefined) {
@@ -482,13 +488,13 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       const now = this.clock.now();
       const session = touchSession(this.state.session, selection.profile.kind, now);
       const assistant = streamingAssistant(previousAssistant.id, session.id, selection, now);
-      const ownerId = this.ids.next();
+      const clientTurnId = this.ids.next();
       const history = selectRecentConversationTurns(excludingTurn(this.state.messages, previousUser.id, previousAssistant.id));
-      if (!await this.repository.restartAssistantTurn(session, previousUser, assistant, ownerId)) {
+      if (!await this.repository.restartRelayAssistantTurn(session, previousUser, assistant, clientTurnId, relayRevision(selection))) {
         return false;
       }
       const run = makeRun(
-        this.ids.next(), ownerId, settings.baseUrl, session, previousUser, assistant, selection, history,
+        this.ids.next(), clientTurnId, session, previousUser, assistant, selection, history,
         await this.repository.listAttachments(previousUser.id),
         this.webSearchEnabledFor(selection.profile.kind)
       );
@@ -510,7 +516,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         contextTruncated: history.length < excludingTurn(this.state.messages, previousUser.id, previousAssistant.id).length
       };
       this.publish(true);
-      void this.beginNetwork(run);
+      void this.beginRelay(run);
       return true;
     });
   }
@@ -518,10 +524,15 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
   async stop(): Promise<boolean> {
     return await this.enqueueCommand(async (): Promise<boolean> => {
       const run = this.activeRun;
-      if (run === undefined) {
+      if (run === undefined || run.binding?.relayJobId === undefined) {
         return false;
       }
-      await this.finishRun(run, 'cancelled', undefined, true);
+      try {
+        await this.relay.cancel(run.binding.relayJobId);
+        this.acceptRelayConnectionState(run, 'recovering');
+      } catch (_) {
+        this.acceptRelayConnectionState(run, 'offline');
+      }
       return true;
     });
   }
@@ -560,13 +571,116 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       if (run === undefined) {
         return;
       }
-      await this.finishRun(
-        run,
-        'interrupted',
-        appError('interrupted', 'The response was interrupted when the app left the foreground.', true, 'background'),
-        false
-      );
+      try {
+        await this.checkpoints.flush(run.assistant.id, run.ownerId, run.text, this.clock.now());
+      } catch (_) {}
+      if (run.subscription !== undefined) {
+        run.subscription.close();
+        run.subscription = undefined;
+      }
+      this.dispatch(run, { kind: 'deliveryChanged', requestId: run.id, deliveryState: 'offline' });
     });
+  }
+
+  async onForeground(): Promise<void> {
+    await this.resumeActiveRelayRun();
+    await this.recoverRelayJobs();
+  }
+
+  /** A narrow platform connectivity callback shares the serialized recovery coordinator. */
+  async onNetworkAvailable(): Promise<void> {
+    await this.resumeActiveRelayRun();
+    await this.recoverRelayJobs();
+  }
+
+  /** The live run is excluded from cold recovery, so resume it before that scan. */
+  private async resumeActiveRelayRun(): Promise<void> {
+    await this.enqueueCommand(async (): Promise<void> => {
+      const run = this.activeRun;
+      if (run === undefined) {
+        return;
+      }
+      if (run.binding?.relayJobId === undefined) {
+        void this.beginRelay(run);
+        return;
+      }
+      void this.replayBoundRun(run);
+    });
+  }
+
+  /** Replays bound jobs and idempotently submits only persisted unbound relay turns. */
+  async recoverRelayJobs(): Promise<void> {
+    const queued = this.recoveryTail.then(async (): Promise<void> => {
+      try {
+        await this.recoverRelayJobsNow();
+      } catch (_) {
+        // The next foreground/network restoration retries the same durable
+        // binding or client-turn id. Do not surface adapter detail to pages.
+      }
+    });
+    this.recoveryTail = queued;
+    await queued;
+  }
+
+  private async recoverRelayJobsNow(): Promise<void> {
+    const bindings = await this.repository.listRelayJobBindings();
+    for (let index = 0; index < bindings.length; index += 1) {
+      const binding = bindings[index];
+      if (binding.relayJobId === undefined) {
+        continue;
+      }
+      if (this.activeRun !== undefined && this.activeRun.binding?.assistantMessageId === binding.assistantMessageId) {
+        continue;
+      }
+      if (isTerminalRelayBinding(binding)) {
+        await this.acknowledgeTerminalBinding(binding);
+        continue;
+      }
+      try {
+        await this.relay.replay(binding.relayJobId, binding.lastAppliedSequence, new RecoveryRelayObserver(this, binding));
+      } catch (_) {}
+    }
+    const candidates = await this.repository.listRelaySubmissionCandidates();
+    for (let index = 0; index < candidates.length; index += 1) {
+      const candidate = candidates[index];
+      if (this.activeRun !== undefined && this.activeRun.assistant.id === candidate.assistant.id) {
+        continue;
+      }
+      await this.recoverRelaySubmission(candidate);
+    }
+  }
+
+  private async recoverRelaySubmission(candidate: RelaySubmissionCandidate): Promise<void> {
+    try {
+      const uploadIds = candidate.uploadIds.length > 0
+        ? candidate.uploadIds.slice()
+        : await this.uploadAttachments(candidate.attachments);
+      if (candidate.uploadIds.length === 0 && uploadIds.length > 0) {
+        await this.repository.setRelayUploadIds(candidate.assistant.id, candidate.binding.clientTurnId, uploadIds);
+      }
+      const job = await this.relay.createJob({
+        clientTurnId: candidate.binding.clientTurnId,
+        sessionId: candidate.session.id,
+        profileKind: candidate.profileKind,
+        history: relayHistory(candidate.history),
+        input: candidate.user.text,
+        uploadIds: uploadIds
+      });
+      const binding = await this.repository.bindRelayJob(candidate.assistant.id, candidate.binding.clientTurnId, job);
+      await this.relay.replay(binding.relayJobId!, binding.lastAppliedSequence, new RecoveryRelayObserver(this, binding));
+    } catch (_) {
+      // Retain the unbound row and idempotency key for a later recovery.
+    }
+  }
+
+  acceptRecoveredRelayEvent(binding: RelayJobBinding, event: RelayEvent): void {
+    this.eventTail = this.eventTail.then(async (): Promise<void> => {
+      const applied = await this.repository.applyRelayEvent(binding, event, this.clock.now());
+      if (applied.outcome !== 'applied' || !applied.terminal || applied.binding.relayJobId === undefined) {
+        return;
+      }
+      await this.acknowledgeTerminalBinding(applied.binding);
+    }).catch((): void => {});
   }
 
   async refreshConfiguration(): Promise<void> {
@@ -591,49 +705,123 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
     });
   }
 
-  private async beginNetwork(run: ActiveRun): Promise<void> {
+  private async beginRelay(run: ActiveRun): Promise<void> {
     try {
-      const cancellation = await this.network.stream(await this.networkRequest(run), new ActiveRunObserver(this, run));
-      run.cancellation = cancellation;
-      if (this.activeRun !== run || !run.acceptingEvents) {
-        cancellation.cancel();
-      }
-    } catch (_) {
-      this.acceptTransportEvent(run, {
-        kind: 'failed',
-        error: run.attachments.length > 0
-          ? appError('invalidRequest', 'One attached image is no longer available. Remove it and choose it again.', false, 'image_unavailable')
-          : appError('networkUnavailable', 'The connection could not be started. Please retry.', true, 'stream_start_failed')
+      const uploadIds = await this.uploadAttachments(run.attachments);
+      await this.repository.setRelayUploadIds(run.assistant.id, run.clientTurnId, uploadIds);
+      const job = await this.relay.createJob({
+        clientTurnId: run.clientTurnId,
+        sessionId: run.session.id,
+        profileKind: run.selection.profile.kind,
+        history: relayHistory(run.history),
+        input: run.user.text,
+        uploadIds: uploadIds
       });
+      run.binding = await this.repository.bindRelayJob(run.assistant.id, run.clientTurnId, job);
+      const subscription = await this.relay.replay(job.id, run.binding.lastAppliedSequence, new ActiveRunObserver(this, run));
+      run.subscription = subscription;
+      if (this.activeRun !== run || !run.acceptingEvents) {
+        subscription.close();
+      }
+    } catch (error) {
+      // A create/replay failure never discards the persisted idempotency key or
+      // converts the relay-bound placeholder to interrupted. Recovery retries
+      // the same clientTurnId after foreground/network restoration.
+      this.acceptRelayConnectionState(run, 'offline');
     }
   }
 
-  private async networkRequest(run: ActiveRun): Promise<ChatRequestContract> {
-    const currentImages = run.attachments.length === 0
-      ? []
-      : await this.requireMedia().imageEncoder.encode(run.attachments);
-    return {
-      baseUrl: run.baseUrl,
-      selection: run.selection,
-      history: run.history,
-      currentMessage: run.user,
-      currentImages: currentImages,
-      assistantMessageId: run.assistant.id,
-      webSearchEnabled: run.webSearchEnabled
-    };
+  private async uploadAttachments(attachments: Array<Attachment>): Promise<Array<string>> {
+    if (attachments.length === 0) {
+      return [];
+    }
+    const images: Array<RequestImageData> = await this.requireMedia().imageEncoder.encode(attachments);
+    const uploadIds: Array<string> = [];
+    for (let index = 0; index < images.length; index += 1) {
+      const upload = await this.relay.uploadImage(images[index]);
+      uploadIds.push(upload.uploadId);
+    }
+    return uploadIds;
   }
 
-  /** Transport-only entry point; page code subscribes to ChatViewState instead. */
-  acceptTransportEvent(run: ActiveRun, event: ResponseStreamEvent): void {
+  /** Relay-only entry point; page code subscribes to ChatViewState instead. */
+  acceptRelayEvent(run: ActiveRun, event: RelayEvent): void {
     this.eventTail = this.eventTail.then(async (): Promise<void> => {
       if (this.activeRun !== run || !run.acceptingEvents || run.finishing) {
         return;
       }
-      await this.applyEvent(run, event);
+      const binding = run.binding;
+      if (binding === undefined) {
+        return;
+      }
+      const applied = await this.repository.applyRelayEvent(binding, event, this.clock.now());
+      run.binding = applied.binding;
+      if (applied.outcome === 'duplicate') {
+        return;
+      }
+      if (applied.outcome === 'gap') {
+        this.acceptRelayConnectionState(run, 'recovering');
+        if (run.subscription !== undefined) {
+          run.subscription.close();
+          run.subscription = undefined;
+        }
+        void this.replayBoundRun(run);
+        return;
+      }
+      if (event.type === 'reasoning_summary_delta' && event.reasoningSummaryDelta !== undefined) {
+        run.assistant = withReasoningSummary(run.assistant, event.reasoningSummaryDelta, this.clock.now());
+        this.replaceAssistantInState(run.assistant);
+      }
+      await this.applyEvent(run, responseEventForRelay(event, run.assistant.id));
+      if (applied.terminal && run.binding.relayJobId !== undefined) {
+        await this.acknowledgeTerminalBinding(run.binding);
+      }
     }).catch((): void => {
       // The following event remains eligible. Terminal paths use sanitized
       // persistence state rather than surfacing adapter exception strings.
     });
+  }
+
+  acceptRelayConnectionState(run: ActiveRun, deliveryState: 'connected' | 'recovering' | 'offline'): void {
+    this.eventTail = this.eventTail.then(async (): Promise<void> => {
+      if (this.activeRun !== run || !run.acceptingEvents || run.finishing) {
+        return;
+      }
+      this.dispatch(run, { kind: 'deliveryChanged', requestId: run.id, deliveryState: deliveryState });
+    }).catch((): void => {});
+  }
+
+  private async replayBoundRun(run: ActiveRun): Promise<void> {
+    if (run.binding?.relayJobId === undefined || this.activeRun !== run || !run.acceptingEvents) {
+      return;
+    }
+    try {
+      const subscription = await this.relay.replay(
+        run.binding.relayJobId,
+        run.binding.lastAppliedSequence,
+        new ActiveRunObserver(this, run)
+      );
+      run.subscription = subscription;
+      if (this.activeRun !== run || !run.acceptingEvents) {
+        subscription.close();
+      }
+    } catch (_) {
+      this.acceptRelayConnectionState(run, 'offline');
+    }
+  }
+
+  /** ACK only after the terminal cursor is committed; retry remains safe after process death. */
+  private async acknowledgeTerminalBinding(binding: RelayJobBinding): Promise<void> {
+    if (!isTerminalRelayBinding(binding) || binding.relayJobId === undefined) {
+      return;
+    }
+    try {
+      await this.relay.acknowledge(binding.relayJobId, binding.lastAppliedSequence);
+      await this.repository.markRelayJobAcknowledged(binding, this.clock.now());
+    } catch (_) {
+      // The durable terminal row/cursor remains eligible for the serialized
+      // recovery coordinator; never discard a completed local response.
+    }
   }
 
   private async applyEvent(run: ActiveRun, event: ResponseStreamEvent): Promise<void> {
@@ -808,27 +996,18 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
   }
 
   private shouldRetryWithoutSearch(run: ActiveRun, error: AppError): boolean {
-    return run.webSearchEnabled && !run.searchFallbackUsed && error.kind === 'searchUnsupported';
+    // The relay worker owns provider compatibility and never asks the client
+    // to start a second upstream request after a visible event.
+    return false;
   }
 
   private async retryWithoutSearch(run: ActiveRun): Promise<void> {
-    run.searchFallbackUsed = true;
-    run.webSearchEnabled = false;
-    this.searchUnavailableModels.add(run.selection.profile.kind);
-    if (run.cancellation !== undefined) {
-      run.cancellation.cancel();
-      run.cancellation = undefined;
-    }
-    this.checkpoints.cancel(run.assistant.id);
-    run.text = '';
-    run.sources = [];
-    run.usage = undefined;
-    run.assistant = withAssistantContent(run.assistant, '', 'streaming', undefined, this.clock.now());
-    this.markSearchUnavailable(run);
-    this.dispatch(run, { kind: 'searchFallback', requestId: run.id });
-    this.replaceMessageSources(run.assistant.id, []);
-    this.replaceAssistantInState(run.assistant);
-    await this.beginNetwork(run);
+    await this.finishRun(
+      run,
+      'failed',
+      appError('invalidRequest', 'The relay rejected this request.', false, 'relay_search_unsupported'),
+      false
+    );
   }
 
   private webSearchEnabledFor(kind: ModelKind): boolean {
@@ -853,8 +1032,8 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
     const terminalRequest = reduceRequestState(this.state.request, terminalAction(run.id, status, error));
     run.finishing = true;
     run.acceptingEvents = false;
-    if (run.cancellation !== undefined) {
-      run.cancellation.cancel();
+    if (run.subscription !== undefined) {
+      run.subscription.close();
     }
     if (flushCheckpoint) {
       try {
@@ -921,8 +1100,8 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
     if (this.activeRun === run) {
       this.activeRun = undefined;
     }
-    if (run.cancellation !== undefined) {
-      run.cancellation.cancel();
+    if (run.subscription !== undefined) {
+      run.subscription.close();
     }
     this.checkpoints.cancel(run.assistant.id);
   }
@@ -1103,7 +1282,9 @@ function preNetworkError(error: Object): AppError {
 }
 
 function selectionFor(settings: ChatRuntimeSettings, kind: ModelKind, effort: ReasoningEffort | undefined): ModelSelection | undefined {
-  const selectedEffort = effort === undefined ? (kind === 'terra' ? settings.terraEffort : settings.solEffort) : effort;
+  const selectedEffort = effort === undefined
+    ? (kind === 'terra' ? settings.terraEffort : kind === 'sol' ? settings.solEffort : settings.grokEffort)
+    : effort;
   return resolveModelSelection(settings.profiles, kind, selectedEffort);
 }
 
@@ -1163,8 +1344,7 @@ function searchActionSummary(action: SearchAction): string {
 
 function makeRun(
   id: string,
-  ownerId: string,
-  baseUrl: string,
+  clientTurnId: string,
   session: ChatSession,
   user: ChatMessage,
   assistant: ChatMessage,
@@ -1175,8 +1355,8 @@ function makeRun(
 ): ActiveRun {
   return {
     id: id,
-    ownerId: ownerId,
-    baseUrl: baseUrl,
+    ownerId: clientTurnId,
+    clientTurnId: clientTurnId,
     session: session,
     user: user,
     assistant: assistant,
@@ -1240,12 +1420,108 @@ function withAssistantContent(
     modelKind: assistant.modelKind,
     modelId: assistant.modelId,
     reasoningEffort: assistant.reasoningEffort,
+    reasoningSummary: assistant.reasoningSummary,
     inputTokens: usage?.inputTokens,
     outputTokens: usage?.outputTokens,
     totalTokens: usage?.totalTokens,
     createdAt: assistant.createdAt,
     updatedAt: updatedAt
   };
+}
+
+class RecoveryRelayObserver implements RelayEventObserver {
+  private readonly orchestrator: ChatOrchestrator;
+  private readonly binding: RelayJobBinding;
+
+  constructor(orchestrator: ChatOrchestrator, binding: RelayJobBinding) {
+    this.orchestrator = orchestrator;
+    this.binding = binding;
+  }
+
+  onEvent(event: RelayEvent): void {
+    this.orchestrator.acceptRecoveredRelayEvent(this.binding, event);
+  }
+
+  onConnectionState(_state: 'connected' | 'recovering' | 'offline'): void {}
+}
+
+function withReasoningSummary(assistant: ChatMessage, delta: string, updatedAt: number): ChatMessage {
+  const current = assistant.reasoningSummary === undefined ? '' : assistant.reasoningSummary;
+  const summary = (current + delta).substring(0, 4096);
+  return {
+    id: assistant.id,
+    sessionId: assistant.sessionId,
+    role: assistant.role,
+    text: assistant.text,
+    status: assistant.status,
+    modelKind: assistant.modelKind,
+    modelId: assistant.modelId,
+    reasoningEffort: assistant.reasoningEffort,
+    reasoningSummary: summary,
+    inputTokens: assistant.inputTokens,
+    outputTokens: assistant.outputTokens,
+    totalTokens: assistant.totalTokens,
+    createdAt: assistant.createdAt,
+    updatedAt: updatedAt
+  };
+}
+
+function responseEventForRelay(event: RelayEvent, messageId: string): ResponseStreamEvent {
+  if (event.type === 'phase') {
+    if (event.phase === 'searching') {
+      return { kind: 'searchStarted' };
+    }
+    return { kind: 'reasoningStarted' };
+  }
+  if (event.type === 'text_delta') {
+    return { kind: 'textDelta', delta: event.textDelta };
+  }
+  if (event.type === 'sources') {
+    const sources: Array<SearchSource> = [];
+    for (let index = 0; index < (event.sources?.length ?? 0); index += 1) {
+      const source = event.sources![index];
+      sources.push({
+        id: source.id,
+        messageId: messageId,
+        title: source.title,
+        url: source.url,
+        domain: source.domain,
+        citationStart: source.citationStart,
+        citationEnd: source.citationEnd
+      });
+    }
+    return { kind: 'searchSources', sources: sources };
+  }
+  if (event.type === 'terminal') {
+    if (event.terminalStatus === 'completed') {
+      return { kind: 'completed' };
+    }
+    if (event.terminalStatus === 'cancelled') {
+      return { kind: 'cancelled' };
+    }
+    return { kind: 'failed', error: event.error };
+  }
+  return { kind: 'started' };
+}
+
+function relayHistory(messages: Array<ChatMessage>): Array<RelayHistoryTurn> {
+  const result: Array<RelayHistoryTurn> = [];
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message.status !== 'completed' || (message.role !== 'user' && message.role !== 'assistant')) {
+      continue;
+    }
+    result.push({ role: message.role, text: message.text });
+  }
+  return result;
+}
+
+function relayRevision(selection: ModelSelection): number {
+  return selection.profile.relayProfileRevision === undefined ? 1 : selection.profile.relayProfileRevision;
+}
+
+function isTerminalRelayBinding(binding: RelayJobBinding): boolean {
+  return binding.state === 'completed' || binding.state === 'failed' || binding.state === 'cancelled';
 }
 
 function replaceMessage(messages: Array<ChatMessage>, replacement: ChatMessage): Array<ChatMessage> {

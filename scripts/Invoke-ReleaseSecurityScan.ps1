@@ -99,12 +99,12 @@ if ($null -eq $git) {
   throw 'Git is required for the release security scan.'
 }
 
-$tracked = @(& git -C $repositoryRoot ls-files 2>$null)
+$tracked = @(& git -c core.safecrlf=false -C $repositoryRoot ls-files 2>$null)
 if ($LASTEXITCODE -ne 0) {
   throw 'Unable to enumerate tracked repository files.'
 }
 
-$untracked = @(& git -C $repositoryRoot ls-files --others --exclude-standard 2>$null)
+$untracked = @(& git -c core.safecrlf=false -C $repositoryRoot ls-files --others --exclude-standard 2>$null)
 if ($LASTEXITCODE -ne 0) {
   throw 'Unable to enumerate non-ignored repository files.'
 }
@@ -130,7 +130,9 @@ $patterns = @(
   [pscustomobject]@{
     Category = 'Private-key block'
     SourcePattern = '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'
-    HistoryPattern = 'BEGIN .*PRIVATE KEY'
+    # Match an actual PEM header rather than this scanner's own detection
+    # expression (which used to create a perpetual false history finding).
+    HistoryPattern = '-----BEGIN[[:space:]][A-Z0-9[:space:]]*PRIVATE KEY-----'
   },
   [pscustomobject]@{
     Category = 'OpenAI-style token'
@@ -185,7 +187,7 @@ foreach ($file in $filesToScan) {
 $diffScanFailures = 0
 $diffText = @()
 foreach ($diffArguments in @(@('diff', '--no-ext-diff', '--unified=0', '--'), @('diff', '--cached', '--no-ext-diff', '--unified=0', '--'))) {
-  $diffOutput = @(& git -C $repositoryRoot @diffArguments 2>$null)
+  $diffOutput = @(& git -c core.safecrlf=false -C $repositoryRoot @diffArguments 2>$null)
   if ($LASTEXITCODE -gt 1) {
     $diffScanFailures++
   } else {
@@ -201,14 +203,14 @@ foreach ($pattern in $patterns) {
 $historyScanFailures = 0
 $historyScanned = $false
 $historyHapFiles = @()
-$commits = @(& git -C $repositoryRoot rev-list --all 2>$null)
+$commits = @(& git -c core.safecrlf=false -C $repositoryRoot rev-list --all 2>$null)
 if ($LASTEXITCODE -ne 0) {
   $historyScanFailures++
 } elseif ($commits.Count -gt 0) {
   $historyScanned = $true
   foreach ($commit in $commits) {
     foreach ($pattern in $patterns) {
-      & git -C $repositoryRoot grep --quiet -I -E -e $pattern.HistoryPattern $commit -- 2>$null
+      & git -c core.safecrlf=false -C $repositoryRoot grep --quiet -I -E -e $pattern.HistoryPattern $commit -- 2>$null
       if ($LASTEXITCODE -eq 0) {
         $historyCounts[$pattern.Category]++
       } elseif ($LASTEXITCODE -ne 1) {
@@ -217,7 +219,7 @@ if ($LASTEXITCODE -ne 0) {
     }
   }
 
-  $historyHapFiles = @(& git -C $repositoryRoot log --all --format= --name-only -- '*.hap' 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+  $historyHapFiles = @(& git -c core.safecrlf=false -C $repositoryRoot log --all --format= --name-only -- '*.hap' 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
   if ($LASTEXITCODE -ne 0) {
     $historyScanFailures++
   }

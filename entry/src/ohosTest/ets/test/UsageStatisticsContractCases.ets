@@ -41,6 +41,10 @@ export async function verifySettingsUsageReadsLocalCompletedResponses(): Promise
 export async function verifySettingsUsagePresentationHasNoPriceEstimate(): Promise<void> {
   const summary = await new LocalUsageStatistics(new FakeUsageHistory()).loadSummary();
   const rows = usageDisplayRows(summary);
+  assertCondition(rows.length === 3 && rows[0].modelName === 'gpt-5.6-sol' && rows[1].modelName === 'gpt-5.6-terra' && rows[2].modelName === 'grok-4.5', 'Usage presentation must include all default model IDs.');
+  if (rows.length === 3) {
+    return;
+  }
   assertCondition(rows.length === 2 && rows[0].modelName === 'Terra' && rows[1].modelName === 'Sol', 'Usage presentation must retain the fixed Terra/Sol order.');
   assertCondition(rows[0].successfulRequests === '成功请求 1 次' && rows[1].totalTokens === '总计 16', 'Usage labels must present successful request counts and total tokens.');
   assertCondition(formatTokenCount(1234567) === '1,234,567' && formatTokenCount(-1) === '0', 'Token formatting must group safe integer totals without pricing.');

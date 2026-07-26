@@ -1,9 +1,10 @@
 import { AppError, appError } from '../../domain/common/AppError';
 import { ModelKind } from '../../domain/model/ModelProfile';
-import { ApiKeyVaultPort } from '../../domain/ports/ChatPorts';
+import { ApiKeyVaultPort, RefreshCredentialVaultPort } from '../../domain/ports/ChatPorts';
 
 export const SOL_KEY_ALIAS = 'tangbao.api_key.sol';
 export const TERRA_KEY_ALIAS = 'tangbao.api_key.terra';
+export const RELAY_REFRESH_TOKEN_ALIAS = 'tangbao.relay.refresh_token';
 
 /** Official Asset Store error values, kept here so fakes do not import a Kit. */
 export const ASSET_NOT_FOUND = 24000002;
@@ -122,8 +123,77 @@ export class AssetVaultService implements ApiKeyVaultPort {
   }
 }
 
+/**
+ * The sole persistent authentication value in the relay client. Access tokens
+ * are deliberately absent: they are held only by the network session manager.
+ */
+export class RefreshCredentialVaultService implements RefreshCredentialVaultPort {
+  private readonly assetStore: AssetStoreGateway;
+  private readonly codec: Utf8Codec;
+
+  constructor(assetStore: AssetStoreGateway, codec: Utf8Codec) {
+    this.assetStore = assetStore;
+    this.codec = codec;
+  }
+
+  async load(): Promise<string | undefined> {
+    try {
+      const records = await this.assetStore.querySecret(RELAY_REFRESH_TOKEN_ALIAS);
+      if (records.length === 0 || records[0].secret === undefined) {
+        return undefined;
+      }
+      return this.codec.decode(records[0].secret);
+    } catch (error) {
+      if (hasCode(error, ASSET_NOT_FOUND)) {
+        return undefined;
+      }
+      throw new VaultFailure(sanitizeAssetFailure(error));
+    }
+  }
+
+  async save(value: string): Promise<void> {
+    if (value.trim().length === 0) {
+      throw new VaultFailure(appError('authentication', 'The login session could not be saved.', false, 'session_empty'));
+    }
+    const secret = this.codec.encode(value);
+    try {
+      await this.assetStore.update(RELAY_REFRESH_TOKEN_ALIAS, secret);
+      return;
+    } catch (error) {
+      if (!hasCode(error, ASSET_NOT_FOUND)) {
+        throw new VaultFailure(sanitizeAssetFailure(error));
+      }
+    }
+    try {
+      await this.assetStore.add(RELAY_REFRESH_TOKEN_ALIAS, secret);
+    } catch (error) {
+      if (hasCode(error, ASSET_DUPLICATED)) {
+        try {
+          await this.assetStore.update(RELAY_REFRESH_TOKEN_ALIAS, secret);
+          return;
+        } catch (retryError) {
+          throw new VaultFailure(sanitizeAssetFailure(retryError));
+        }
+      }
+      throw new VaultFailure(sanitizeAssetFailure(error));
+    }
+  }
+
+  async clear(): Promise<void> {
+    try {
+      await this.assetStore.remove(RELAY_REFRESH_TOKEN_ALIAS);
+    } catch (error) {
+      if (!hasCode(error, ASSET_NOT_FOUND)) {
+        throw new VaultFailure(sanitizeAssetFailure(error));
+      }
+    }
+  }
+}
+
 export function aliasForModel(modelKind: ModelKind): string {
-  return modelKind === 'sol' ? SOL_KEY_ALIAS : TERRA_KEY_ALIAS;
+  if (modelKind === 'sol') return SOL_KEY_ALIAS;
+  if (modelKind === 'terra') return TERRA_KEY_ALIAS;
+  return 'tangbao.api_key.grok-4.5';
 }
 
 /** Converts platform failures to stable, safe application errors only. */

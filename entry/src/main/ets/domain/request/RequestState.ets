@@ -22,6 +22,8 @@ export interface RequestState {
   searchUnavailable?: boolean;
   usage?: TokenUsage;
   error?: AppError;
+  /** Transport health is separate from the relay worker's model-work phase. */
+  deliveryState?: 'connected' | 'recovering' | 'offline';
 }
 
 export type RequestActionKind =
@@ -36,6 +38,7 @@ export type RequestActionKind =
   | 'failed'
   | 'cancelled'
   | 'interrupted'
+  | 'deliveryChanged'
   | 'retry'
   | 'reset';
 
@@ -52,6 +55,7 @@ export interface RequestAction {
   usage?: TokenUsage;
   error?: AppError;
   searchUnavailable?: boolean;
+  deliveryState?: 'connected' | 'recovering' | 'offline';
 }
 
 export function initialRequestState(): RequestState {

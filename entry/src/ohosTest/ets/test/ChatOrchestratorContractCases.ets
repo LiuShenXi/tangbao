@@ -12,6 +12,7 @@ import {
   Attachment,
   ChatMessage,
   ChatSession,
+  MessageStatus,
   NormalizedImage,
   ResponseStreamEvent,
   SearchSource,
@@ -26,9 +27,9 @@ import {
   ChatRuntimeSettings,
   ChatRuntimeSettingsPort,
   RequestCancellation,
-  ResponsesNetworkPort,
-  ResponseStreamObserver
+  RelayChatPort
 } from '../../../main/ets/domain/ports/ChatPorts';
+import { RelayEvent, RelayEventApplyResult, RelayEventObserver, RelayJobBinding, RelayJobCreateInput, RelayJobDescriptor, RelaySubmissionCandidate, RelaySubscription, RelayUpload } from '../../../main/ets/domain/relay/RelayContracts';
 import { AssistantDraftWriter, DraftCheckpointController, DraftCheckpointScheduler, ScheduledDraftTask } from '../../../main/ets/infrastructure/persistence/DraftCheckpointController';
 import { ComposerAttachmentDraftPort, FinalizedAttachmentDraft } from '../../../main/ets/application/media/AttachmentDraftService';
 import { MediaAcquisitionResult } from '../../../main/ets/application/media/MediaAcquisitionService';
@@ -89,29 +90,66 @@ class TestScheduler implements ChatUiScheduler, DraftCheckpointScheduler {
   }
 }
 
-class TestCancellation implements RequestCancellation {
+class TestCancellation implements RequestCancellation, RelaySubscription {
   cancelled = false;
 
   cancel(): void {
     this.cancelled = true;
   }
+
+  close(): void { this.cancel(); }
 }
 
-class FakeNetwork implements ResponsesNetworkPort {
+class FakeNetwork implements RelayChatPort {
   readonly requests: Array<ChatRequestContract> = [];
-  private observer: ResponseStreamObserver | undefined = undefined;
+  readonly jobs: Array<RelayJobCreateInput> = [];
+  uploadCount = 0;
+  replayCount = 0;
+  private observer: RelayEventObserver | undefined = undefined;
   readonly cancellation: TestCancellation = new TestCancellation();
+  private nextSequence = 1;
+  failCreate = false;
+  failAcknowledgement = false;
+  readonly acknowledgements: Array<string> = [];
 
-  async stream(request: ChatRequestContract, observer: ResponseStreamObserver): Promise<RequestCancellation> {
-    this.requests.push(request);
+  async uploadImage(_image: RequestImageData): Promise<RelayUpload> {
+    this.uploadCount += 1;
+    return { uploadId: 'upload-' + this.uploadCount.toString(), expiresAt: 1 };
+  }
+  async createJob(input: RelayJobCreateInput): Promise<RelayJobDescriptor> {
+    this.jobs.push(input);
+    if (this.failCreate) {
+      throw new Error('fixture-only relay create failure');
+    }
+    const current: ChatMessage = { id: input.clientTurnId + '-user', sessionId: input.sessionId, role: 'user', text: input.input, status: 'completed', createdAt: 1, updatedAt: 1 };
+    this.requests.push({
+      baseUrl: 'https://relay.invalid', selection: { profile: copyProfile(TERRA_MODEL_PROFILE), effort: 'medium' }, history: [],
+      currentMessage: current, currentImages: [], assistantMessageId: input.clientTurnId + '-assistant', webSearchEnabled: true
+    });
+    return { id: 'job-' + input.clientTurnId, state: 'queued', lastSequence: 0, profileRevision: 1 };
+  }
+  async getJob(_jobId: string): Promise<RelayJobDescriptor> { return { id: 'job', state: 'queued', lastSequence: 0, profileRevision: 1 }; }
+  async replay(_jobId: string, _afterSequence: number, observer: RelayEventObserver): Promise<RelaySubscription> {
+    this.replayCount += 1;
     this.observer = observer;
     return this.cancellation;
   }
+  async acknowledge(jobId: string, lastSequence: number): Promise<void> {
+    this.acknowledgements.push(jobId + ':' + lastSequence.toString());
+    if (this.failAcknowledgement) {
+      throw new Error('fixture-only acknowledgement failure');
+    }
+  }
+  async cancel(_jobId: string): Promise<RelayJobDescriptor> { return { id: 'job', state: 'cancelled', lastSequence: this.nextSequence, profileRevision: 1, terminalStatus: 'cancelled' }; }
 
   emit(event: ResponseStreamEvent): void {
-    if (this.observer !== undefined) {
-      this.observer.onEvent(event);
-    }
+    if (this.observer === undefined) { return; }
+    this.observer.onEvent(relayEventFor(event, this.nextSequence));
+    this.nextSequence += 1;
+  }
+
+  emitRelay(event: RelayEvent): void {
+    if (this.observer !== undefined) { this.observer.onEvent(event); }
   }
 }
 
@@ -126,7 +164,8 @@ class FakeSettings implements ChatRuntimeSettingsPort {
       profiles: [copyProfile(TERRA_MODEL_PROFILE), copyProfile(SOL_MODEL_PROFILE)],
       lastModelKind: 'terra',
       terraEffort: 'medium',
-      solEffort: 'medium'
+      solEffort: 'medium',
+      grokEffort: 'medium'
     };
   }
 
@@ -139,7 +178,8 @@ class FakeSettings implements ChatRuntimeSettingsPort {
       profiles: this.settings.profiles.map((profile: ModelProfile): ModelProfile => copyProfile(profile)),
       lastModelKind: this.settings.lastModelKind,
       terraEffort: this.settings.terraEffort,
-      solEffort: this.settings.solEffort
+      solEffort: this.settings.solEffort,
+      grokEffort: this.settings.grokEffort
     };
   }
 
@@ -273,6 +313,8 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
   readonly messages: Map<string, Array<ChatMessage>> = new Map<string, Array<ChatMessage>>();
   readonly attachments: Map<string, Array<Attachment>> = new Map<string, Array<Attachment>>();
   readonly sources: Array<SearchSource> = [];
+  readonly relayCandidates: Map<string, RelaySubmissionCandidate> = new Map<string, RelaySubmissionCandidate>();
+  readonly acknowledgedRelayJobs: Set<string> = new Set<string>();
   readonly events: Array<string> = [];
   finalizedSources: Array<SearchSource> = [];
   finalizedActivities: Array<ToolActivity> = [];
@@ -324,6 +366,7 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
   async clearSessions(): Promise<void> {
     this.sessions.clear();
     this.messages.clear();
+    this.relayCandidates.clear();
     this.clearCount += 1;
     this.events.push('clear');
   }
@@ -476,6 +519,138 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
     }
     this.recoverCount += 1;
     return recovered;
+  }
+
+  async createRelayTurn(session: ChatSession, user: ChatMessage, assistant: ChatMessage, attachments: Array<Attachment>, clientTurnId: string, profileRevision: number): Promise<void> {
+    await this.createStreamingTurn(session, user, assistant, attachments, clientTurnId);
+    this.relayCandidates.set(assistant.id, {
+      binding: { assistantMessageId: assistant.id, clientTurnId: clientTurnId, profileRevision: profileRevision, lastAppliedSequence: 0, state: 'submitting' },
+      session: session,
+      user: user,
+      assistant: assistant,
+      history: [],
+      attachments: attachments.slice(),
+      uploadIds: [],
+      profileKind: assistant.modelKind === undefined ? 'terra' : assistant.modelKind
+    });
+  }
+
+  async restartRelayAssistantTurn(session: ChatSession, user: ChatMessage, assistant: ChatMessage, clientTurnId: string, profileRevision: number): Promise<boolean> {
+    const restarted = await this.restartAssistantTurn(session, user, assistant, clientTurnId);
+    if (restarted) {
+      this.relayCandidates.set(assistant.id, {
+        binding: { assistantMessageId: assistant.id, clientTurnId: clientTurnId, profileRevision: profileRevision, lastAppliedSequence: 0, state: 'submitting' },
+        session: session,
+        user: user,
+        assistant: assistant,
+        history: [],
+        attachments: [],
+        uploadIds: [],
+        profileKind: assistant.modelKind === undefined ? 'terra' : assistant.modelKind
+      });
+    }
+    return restarted;
+  }
+
+  async bindRelayJob(assistantMessageId: string, clientTurnId: string, job: RelayJobDescriptor): Promise<RelayJobBinding> {
+    const binding: RelayJobBinding = { assistantMessageId: assistantMessageId, clientTurnId: clientTurnId, relayJobId: job.id, profileRevision: job.profileRevision, lastAppliedSequence: 0, state: job.state };
+    const candidate = this.relayCandidates.get(assistantMessageId);
+    if (candidate !== undefined) {
+      this.relayCandidates.set(assistantMessageId, {
+        binding: binding,
+        session: candidate.session,
+        user: candidate.user,
+        assistant: candidate.assistant,
+        history: candidate.history.slice(),
+        attachments: candidate.attachments.slice(),
+        uploadIds: candidate.uploadIds.slice(),
+        profileKind: candidate.profileKind
+      });
+    }
+    return binding;
+  }
+
+  async setRelayUploadIds(assistantMessageId: string, clientTurnId: string, uploadIds: Array<string>): Promise<void> {
+    const candidate = this.relayCandidates.get(assistantMessageId);
+    if (candidate !== undefined && candidate.binding.clientTurnId === clientTurnId && candidate.binding.relayJobId === undefined) {
+      this.relayCandidates.set(assistantMessageId, {
+        binding: candidate.binding,
+        session: candidate.session,
+        user: candidate.user,
+        assistant: candidate.assistant,
+        history: candidate.history.slice(),
+        attachments: candidate.attachments.slice(),
+        uploadIds: uploadIds.slice(),
+        profileKind: candidate.profileKind
+      });
+    }
+  }
+
+  async listRelayJobBindings(): Promise<Array<RelayJobBinding>> {
+    const bindings: Array<RelayJobBinding> = [];
+    for (const candidate of this.relayCandidates.values()) {
+      if (candidate.binding.relayJobId === undefined || !this.acknowledgedRelayJobs.has(candidate.binding.relayJobId)) {
+        bindings.push(candidate.binding);
+      }
+    }
+    return bindings;
+  }
+
+  async listRelaySubmissionCandidates(): Promise<Array<RelaySubmissionCandidate>> {
+    const candidates: Array<RelaySubmissionCandidate> = [];
+    for (const candidate of this.relayCandidates.values()) {
+      if (candidate.binding.relayJobId === undefined && candidate.binding.state === 'submitting') {
+        candidates.push(candidate);
+      }
+    }
+    return candidates;
+  }
+
+  async applyRelayEvent(binding: RelayJobBinding, event: RelayEvent, updatedAt: number): Promise<RelayEventApplyResult> {
+    const candidate = this.relayCandidates.get(binding.assistantMessageId);
+    const current = candidate === undefined ? binding : candidate.binding;
+    if (event.seq <= current.lastAppliedSequence) {
+      return { outcome: 'duplicate', binding: current, terminal: event.type === 'terminal' };
+    }
+    if (event.seq !== current.lastAppliedSequence + 1) {
+      return { outcome: 'gap', binding: current, terminal: false };
+    }
+    for (const sessionId of this.messages.keys()) {
+      const messages = this.messages.get(sessionId) ?? [];
+      const next: Array<ChatMessage> = [];
+      for (let index = 0; index < messages.length; index += 1) {
+        const message = messages[index];
+        if (message.id !== binding.assistantMessageId) { next.push(message); continue; }
+        if (event.type === 'text_delta' && event.textDelta !== undefined) {
+          next.push(copyMessageWith(message, message.text + event.textDelta, message.reasoningSummary, message.status, updatedAt));
+        } else if (event.type === 'reasoning_summary_delta' && event.reasoningSummaryDelta !== undefined) {
+          next.push(copyMessageWith(message, message.text, ((message.reasoningSummary ?? '') + event.reasoningSummaryDelta).substring(0, 4096), message.status, updatedAt));
+        } else if (event.type === 'terminal' && event.terminalStatus !== undefined) {
+          next.push(copyMessageWith(message, message.text, message.reasoningSummary, event.terminalStatus, updatedAt));
+        } else { next.push(message); }
+      }
+      this.messages.set(sessionId, next);
+    }
+    const nextBinding: RelayJobBinding = { assistantMessageId: current.assistantMessageId, clientTurnId: current.clientTurnId, relayJobId: current.relayJobId, profileRevision: current.profileRevision, lastAppliedSequence: event.seq, state: event.type === 'terminal' && event.terminalStatus !== undefined ? event.terminalStatus : current.state };
+    if (candidate !== undefined) {
+      this.relayCandidates.set(binding.assistantMessageId, {
+        binding: nextBinding,
+        session: candidate.session,
+        user: candidate.user,
+        assistant: candidate.assistant,
+        history: candidate.history.slice(),
+        attachments: candidate.attachments.slice(),
+        uploadIds: candidate.uploadIds.slice(),
+        profileKind: candidate.profileKind
+      });
+    }
+    return { outcome: 'applied', binding: nextBinding, terminal: event.type === 'terminal' };
+  }
+
+  async markRelayJobAcknowledged(binding: RelayJobBinding, _acknowledgedAt: number): Promise<void> {
+    if (binding.relayJobId !== undefined) {
+      this.acknowledgedRelayJobs.add(binding.relayJobId);
+    }
   }
 }
 
@@ -1001,6 +1176,25 @@ export async function verifyPreNetworkFailuresPublishTypedSafeRecoveryState(): P
   );
 }
 
+function relayEventFor(event: ResponseStreamEvent, seq: number): RelayEvent {
+  if (event.kind === 'textDelta') { return { seq: seq, type: 'text_delta', textDelta: event.delta }; }
+  if (event.kind === 'searchSources') { return { seq: seq, type: 'sources', sources: event.sources }; }
+  if (event.kind === 'searchStarted') { return { seq: seq, type: 'phase', phase: 'searching' }; }
+  if (event.kind === 'completed') { return { seq: seq, type: 'terminal', terminalStatus: 'completed', usage: event.usage }; }
+  if (event.kind === 'cancelled') { return { seq: seq, type: 'terminal', terminalStatus: 'cancelled' }; }
+  if (event.kind === 'failed') { return { seq: seq, type: 'terminal', terminalStatus: 'failed', error: event.error }; }
+  return { seq: seq, type: 'phase', phase: 'reasoning' };
+}
+
+function copyMessageWith(message: ChatMessage, text: string, reasoningSummary: string | undefined, status: MessageStatus, updatedAt: number): ChatMessage {
+  return {
+    id: message.id, sessionId: message.sessionId, role: message.role, text: text, status: status,
+    modelKind: message.modelKind, modelId: message.modelId, reasoningEffort: message.reasoningEffort, reasoningSummary: reasoningSummary,
+    inputTokens: message.inputTokens, outputTokens: message.outputTokens, totalTokens: message.totalTokens,
+    createdAt: message.createdAt, updatedAt: updatedAt
+  };
+}
+
 function copyProfile(profile: ModelProfile): ModelProfile {
   return {
     kind: profile.kind,
@@ -1080,29 +1274,139 @@ export interface ChatOrchestratorContractCase {
   verify: () => Promise<void>;
 }
 
+export async function verifyRelaySubmissionReplaysSafeSummaryAndTerminal(): Promise<void> {
+  const value = fixture();
+  assertCondition(await value.orchestrator.send({ text: 'relay question' }), 'A relay turn must persist locally before submission.');
+  await settle();
+  assertCondition(value.network.jobs.length === 1 && value.network.jobs[0].clientTurnId.length > 0, 'Relay submission must use one durable idempotency key.');
+  value.network.emitRelay({ seq: 1, type: 'phase', phase: 'reasoning' });
+  value.network.emitRelay({ seq: 2, type: 'reasoning_summary_delta', reasoningSummaryDelta: '安全摘要' });
+  value.network.emitRelay({ seq: 3, type: 'text_delta', textDelta: '已恢复答案' });
+  value.network.emitRelay({ seq: 4, type: 'terminal', terminalStatus: 'completed' });
+  await settle();
+  const assistant = value.orchestrator.getSnapshot().messages[1];
+  assertCondition(assistant.text === '已恢复答案' && assistant.reasoningSummary === '安全摘要' && assistant.status === 'completed', 'Relay events must persist safe text, summary, and terminal state in order.');
+}
+
+export async function verifyColdRecoveryResubmitsUnboundRelayTurnWithOriginalIdempotencyKey(): Promise<void> {
+  const initial = fixture();
+  initial.network.failCreate = true;
+  assertCondition(await initial.orchestrator.send({ text: 'cold recovery question' }), 'The local relay turn must commit before its first create attempt.');
+  await settle();
+  assertCondition(initial.network.jobs.length === 1, 'The initial create failure must still preserve one attempted idempotency key.');
+  const originalClientTurnId = initial.network.jobs[0].clientTurnId;
+
+  const recoveryNetwork = new FakeNetwork();
+  const recoveryScheduler = new TestScheduler();
+  const recovered = new ChatOrchestrator(
+    initial.repository,
+    recoveryNetwork,
+    initial.settings,
+    new DraftCheckpointController(initial.repository, recoveryScheduler),
+    undefined,
+    new TestIds(),
+    new TestClock(),
+    recoveryScheduler
+  );
+  await recovered.recoverRelayJobs();
+  await settle();
+  assertCondition(
+    recoveryNetwork.jobs.length === 1 && recoveryNetwork.jobs[0].clientTurnId === originalClientTurnId,
+    'Cold recovery must recreate the same relay job with its persisted client-turn id.'
+  );
+  await recovered.recoverRelayJobs();
+  await settle();
+  assertCondition(recoveryNetwork.jobs.length === 1, 'Once bound, later recovery must replay instead of creating a second job.');
+}
+
+export async function verifyRelayCursorRejectsDuplicatesAndRepairsGaps(): Promise<void> {
+  const value = fixture();
+  assertCondition(await value.orchestrator.send({ text: 'cursor question' }), 'A relay turn must start before cursor handling is exercised.');
+  await settle();
+  value.network.emitRelay({ seq: 1, type: 'text_delta', textDelta: 'A' });
+  value.network.emitRelay({ seq: 1, type: 'text_delta', textDelta: 'duplicate' });
+  value.network.emitRelay({ seq: 3, type: 'text_delta', textDelta: 'gap' });
+  await settle();
+  assertCondition(value.orchestrator.getSnapshot().messages[1].text === 'A', 'Duplicate and gap sequences must not append any visible text.');
+  value.network.emitRelay({ seq: 2, type: 'text_delta', textDelta: 'B' });
+  await settle();
+  assertCondition(value.orchestrator.getSnapshot().messages[1].text === 'AB', 'The missing next sequence must resume the single durable answer.');
+}
+
+export async function verifyBackgroundPreservesRelayJobAndForegroundReplaysIt(): Promise<void> {
+  const value = fixture();
+  assertCondition(await value.orchestrator.send({ text: 'background question' }), 'A relay job must exist before background recovery is tested.');
+  await settle();
+  await value.orchestrator.onBackground();
+  assertCondition(value.orchestrator.getSnapshot().messages[1].status === 'streaming', 'Background must checkpoint/close only the local subscription, never locally interrupt the relay answer.');
+  assertCondition((await value.repository.listRelayJobBindings()).length === 1, 'Background must retain the durable relay binding and cursor.');
+  const replayCountBeforeForeground = value.network.replayCount;
+  await value.orchestrator.onForeground();
+  await settle();
+  assertCondition(value.network.replayCount > replayCountBeforeForeground, 'Foreground/network recovery must replay the retained relay job rather than create another turn.');
+}
+
+export async function verifyNetworkAvailabilityReplaysTheActiveRelayJob(): Promise<void> {
+  const value = fixture();
+  assertCondition(await value.orchestrator.send({ text: 'network recovery question' }), 'A relay job must exist before network recovery is tested.');
+  await settle();
+  await value.orchestrator.onBackground();
+  const replayCountBeforeNetwork = value.network.replayCount;
+  await value.orchestrator.onNetworkAvailable();
+  await settle();
+  assertCondition(
+    value.network.replayCount > replayCountBeforeNetwork,
+    'A network-available callback must replay the active bound relay job, which is intentionally excluded from cold recovery.'
+  );
+}
+
+export async function verifyTerminalAcknowledgementRetriesAfterColdStart(): Promise<void> {
+  const initial = fixture();
+  initial.network.failAcknowledgement = true;
+  assertCondition(await initial.orchestrator.send({ text: 'ack retry question' }), 'A relay turn must be created before terminal acknowledgement testing.');
+  await settle();
+  initial.network.emitRelay({ seq: 1, type: 'terminal', terminalStatus: 'completed' });
+  await settle();
+  assertCondition(initial.network.acknowledgements.length === 1, 'The live terminal path must attempt acknowledgement after local persistence.');
+
+  const recoveryNetwork = new FakeNetwork();
+  const recoveryScheduler = new TestScheduler();
+  const recovered = new ChatOrchestrator(initial.repository, recoveryNetwork, initial.settings,
+    new DraftCheckpointController(initial.repository, recoveryScheduler), undefined, new TestIds(), new TestClock(), recoveryScheduler);
+  await recovered.recoverRelayJobs();
+  await settle();
+  assertCondition(recoveryNetwork.acknowledgements.length === 1, 'A terminal cursor left unacknowledged by a crash/failure must be acknowledged on cold recovery.');
+  assertCondition((await initial.repository.listRelayJobBindings()).length === 0, 'A successful retry must mark the local terminal binding acknowledged.');
+}
+
+export async function verifyColdRecoveryReusesPersistedUploadIds(): Promise<void> {
+  const initial = fixture(true);
+  initial.network.failCreate = true;
+  await initial.orchestrator.addDraftCameraPhoto();
+  assertCondition(await initial.orchestrator.send({ text: 'image retry question' }), 'An image relay turn must persist before create response loss.');
+  await settle();
+  const originalClientTurnId = initial.network.jobs[0].clientTurnId;
+  assertCondition(initial.network.uploadCount === 1, 'The initial attempt must upload the current image once.');
+
+  const recoveryNetwork = new FakeNetwork();
+  const recoveryScheduler = new TestScheduler();
+  const recovered = new ChatOrchestrator(initial.repository, recoveryNetwork, initial.settings,
+    new DraftCheckpointController(initial.repository, recoveryScheduler), undefined, new TestIds(), new TestClock(), recoveryScheduler);
+  await recovered.recoverRelayJobs();
+  await settle();
+  assertCondition(recoveryNetwork.uploadCount === 0, 'A recovered unbound submission must reuse persisted upload ids instead of uploading image bytes again.');
+  assertCondition(
+    recoveryNetwork.jobs.length === 1 && recoveryNetwork.jobs[0].clientTurnId === originalClientTurnId && recoveryNetwork.jobs[0].uploadIds[0] === 'upload-1',
+    'Cold recovery must submit the original client-turn id with its original upload identity.'
+  );
+}
+
 export const CHAT_ORCHESTRATOR_CONTRACT_CASES: Array<ChatOrchestratorContractCase> = [
-  { name: 'creates a new turn from safe dynamic settings', verify: verifyF3CreatesTurnWithSafeSettingsAndDynamicSnapshots },
-  { name: 'snapshots every approved model and effort combination', verify: verifyF3SnapshotsEverySupportedModelEffortCombination },
-  { name: 'projects configured models and falls back from removed selections', verify: verifyConfiguredModelsAreProjectedAndLegacySelectionFallsBack },
-  { name: 'coalesces UI updates and checkpoints before completion', verify: verifyF3CompletesAfterCheckpointAndCoalescesUi },
-  { name: 'publishes received deltas before terminal completion', verify: verifyF3PublishesReceivedDeltaBeforeCompletion },
-  { name: 'stops and finalizes partial text as cancelled', verify: verifyF3StopCancelsAndFinalizesPartialText },
-  { name: 'maps safe failures to manual retry state', verify: verifyF3MapsFailureToSafeManualRetryState },
-  { name: 'gates stale reload and the next send until terminal persistence', verify: verifyF3TerminalPersistenceBlocksStaleReloadAndNextSend },
-  { name: 'recovers terminal persistence failures without hiding the answer', verify: verifyF3TerminalPersistenceFailureRecoversDurableInterruptedAnswer },
-  { name: 'retries with the same ids and excludes target history', verify: verifyF3RetryReusesIdsAndExcludesTargetHistory },
-  { name: 'regenerates completed replies without branching rows', verify: verifyF3RegenerateReusesCompletedIds },
-  { name: 'rejects double sends while one run is active', verify: verifyF3RejectsDoubleSendWhileOneRunOwnsProcess },
-  { name: 'interrupts background runs and ignores late events', verify: verifyF3BackgroundInterruptsAndLateEventsCannotResurrect },
-  { name: 'clears active chat state without late resurrection', verify: verifyF3ClearInvalidatesRunBeforeRowsAndUi },
-  { name: 'persists per-model effort and defers model changes to the next request', verify: verifyG1PersistsPerModelEffortAndDefersModelChangeToNextRequest },
-  { name: 'lists renames deletes and reopens full session history while idle', verify: verifyG3ListsRenamesDeletesAndReopensFullHistoryWhenIdle },
-  { name: 'does not invent retryability when reopening failed history', verify: verifyG3ReopenedFailedHistoryDoesNotInventRetryability },
-  { name: 'keeps ordinary responses free of invented search activity', verify: verifyI1OrdinaryResponsesKeepSearchAvailableButPersistNoActivity },
-  { name: 'persists real search sources and concise tool activity', verify: verifyI2SearchEventsPersistSafeSourcesAndActivity },
-  { name: 'retries explicit search incompatibility exactly once', verify: verifyI3RetriesOnlyExplicitSearchIncompatibilityOnce },
-  { name: 'does not downgrade authentication rate or generic request failures', verify: verifyI3DoesNotMisclassifyAuthenticationRateOrGenericInvalidRequest },
-  { name: 'sends only current draft images and retries without duplicating files', verify: verifyH3SendsOnlyCurrentDraftImagesAndRetriesWithoutNewFiles },
-  { name: 'restores image drafts when local turn persistence fails', verify: verifyH3RestoresDraftWhenTurnPersistenceFails },
-  { name: 'publishes typed safe failures for local storage configuration and media preflight', verify: verifyPreNetworkFailuresPublishTypedSafeRecoveryState }
+  { name: 'submits idempotent relay turns and applies safe replay summaries transactionally', verify: verifyRelaySubmissionReplaysSafeSummaryAndTerminal },
+  { name: 'recovers unbound relay submissions with their original idempotency key', verify: verifyColdRecoveryResubmitsUnboundRelayTurnWithOriginalIdempotencyKey },
+  { name: 'rejects duplicate relay sequences and repairs a replay gap', verify: verifyRelayCursorRejectsDuplicatesAndRepairsGaps },
+  { name: 'keeps relay jobs active across background and replays on foreground', verify: verifyBackgroundPreservesRelayJobAndForegroundReplaysIt },
+  { name: 'replays the active relay job when network becomes available', verify: verifyNetworkAvailabilityReplaysTheActiveRelayJob },
+  { name: 'retries terminal acknowledgement after cold-start recovery', verify: verifyTerminalAcknowledgementRetriesAfterColdStart },
+  { name: 'reuses persisted relay upload ids after create response loss', verify: verifyColdRecoveryReusesPersistedUploadIds }
 ];

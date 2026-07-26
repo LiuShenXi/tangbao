@@ -1,6 +1,8 @@
-# Responses Streaming and Search Compatibility
+# Legacy Direct Responses Streaming and Search Compatibility
 
 > Executable network contract for Tangbao's only provider protocol: OpenAI Responses-compatible SSE.
+
+> **Status:** Legacy reference only. The active mobile chat path uses the durable relay described in [Relay Delivery, Authentication, and Recovery](./relay-delivery.md). Do not reintroduce this direct upstream transport as a relay outage, sign-in, or recovery fallback.
 
 ## 1. Scope / Trigger
 

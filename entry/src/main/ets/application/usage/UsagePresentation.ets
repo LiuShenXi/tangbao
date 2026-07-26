@@ -10,7 +10,11 @@ export interface UsageDisplayRow {
 
 /** The settings surface is intentionally a token record, never a price estimate. */
 export function usageDisplayRows(summary: TokenUsageSummary): Array<UsageDisplayRow> {
-  return [usageDisplayRow('Terra', summary.terra), usageDisplayRow('Sol', summary.sol)];
+  return [
+    usageDisplayRow('gpt-5.6-sol', summary.sol),
+    usageDisplayRow('gpt-5.6-terra', summary.terra),
+    usageDisplayRow('grok-4.5', summary.grok)
+  ];
 }
 
 export function formatTokenCount(value: number): string {

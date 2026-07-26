@@ -146,6 +146,47 @@ export function generationStatus(phase: RequestPhase): string {
   return '';
 }
 
+/**
+ * Relay delivery health is a separate, typed presentation concern from the
+ * model work phase. Pages never infer it from socket/provider details.
+ */
+export function deliveryStatus(
+  phase: RequestPhase,
+  deliveryState?: 'connected' | 'recovering' | 'offline'
+): string {
+  if (deliveryState === 'recovering') {
+    return '正在恢复连接，回答已在服务端继续生成';
+  }
+  if (deliveryState === 'offline') {
+    return '连接暂时不可用，回答仍在服务端继续生成';
+  }
+  return generationStatus(phase);
+}
+
+/** The component receives only a relay-approved safe summary projection. */
+export function hasReasoningSummary(summary: string | undefined): boolean {
+  return summary !== undefined && summary.trim().length > 0;
+}
+
+/** Reduced-motion mode keeps the same status information but removes pulsing. */
+export function shouldAnimateLiveStatus(reducedMotion: boolean): boolean {
+  return !reducedMotion;
+}
+
+export type AccountAuthMode = 'register' | 'login';
+export type AccountAuthFailureCode = 'invalid_draft' | 'service_unavailable' | 'save_failed';
+
+/** Account failures are reduced to fixed local copy before reaching ArkUI. */
+export function accountAuthMessage(mode: AccountAuthMode, code: AccountAuthFailureCode): string {
+  if (code === 'invalid_draft') {
+    return mode === 'register' ? '请输入有效邮箱和至少 12 位密码。' : '请输入有效邮箱和密码。';
+  }
+  if (code === 'service_unavailable') {
+    return '账户服务正在准备，请稍后重试。';
+  }
+  return mode === 'register' ? '注册暂未完成，请稍后重试。' : '登录暂未完成，请稍后重试。';
+}
+
 /** Render only from the typed capability state, never from a provider error body. */
 export function searchFallbackNotice(searchUnavailable: boolean | undefined): string {
   return searchUnavailable === true ? '联网搜索暂不可用，本次回答未使用联网信息。' : '';
@@ -194,7 +235,10 @@ export function effortLabel(effort: ReasoningEffort): string {
   return '标准';
 }
 
-export function displayModel(kind: 'terra' | 'sol' | undefined): string {
+export function displayModel(kind: ModelKind | undefined): string {
+  if (kind === 'sol') return 'gpt-5.6-sol';
+  if (kind === 'terra') return 'gpt-5.6-terra';
+  if (kind === 'grok') return 'grok-4.5';
   return kind === 'sol' ? 'Sol · 强力' : 'Terra · 日常';
 }
 
@@ -204,7 +248,7 @@ export function modelIsAvailable(availableKinds: Array<ModelKind>, kind: ModelKi
 }
 
 /** A single toolbar label keeps the next-request model and effort visible together. */
-export function modelEffortLabel(kind: 'terra' | 'sol' | undefined, effort: ReasoningEffort): string {
+export function modelEffortLabel(kind: ModelKind | undefined, effort: ReasoningEffort): string {
   return displayModel(kind) + ' · ' + effortLabel(effort);
 }
 

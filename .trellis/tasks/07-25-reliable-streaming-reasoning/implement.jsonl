@@ -1,0 +1,8 @@
+{"file":".trellis/spec/backend/responses-streaming.md","reason":"Preserve the current Responses-compatible request/decoder boundary while moving upstream streaming into the relay worker."}
+{"file":".trellis/spec/backend/database-guidelines.md","reason":"Use the existing transactional local-RDB and schema-migration rules for relay job cursors, safe summary state, and terminal persistence."}
+{"file":".trellis/spec/backend/secure-configuration.md","reason":"Replace local active-key use with server-managed profiles while retaining strict secret versus safe-setting separation."}
+{"file":".trellis/spec/backend/error-handling.md","reason":"Map relay, authentication, replay, and provider failures to stable user-safe typed errors only."}
+{"file":".trellis/spec/backend/logging-guidelines.md","reason":"Keep keys, tokens, user content, image data, raw SSE, and provider errors out of all diagnostics."}
+{"file":".trellis/spec/frontend/state-management.md","reason":"Keep relay recovery state owned by the orchestrator and apply event/cursor persistence atomically."}
+{"file":".trellis/spec/frontend/component-guidelines.md","reason":"Add the status and reasoning-summary UI without breaking active-chat lifecycle, motion, or stable list-row rules."}
+{"file":".trellis/tasks/07-25-reliable-streaming-reasoning/research/transport-resilience.md","reason":"Repository and HarmonyOS lifecycle evidence supporting durable relay plus cursor replay rather than local background execution."}

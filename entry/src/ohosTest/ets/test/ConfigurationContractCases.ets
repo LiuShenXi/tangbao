@@ -5,10 +5,12 @@ import {
   ConnectionTestInput,
   ConnectionTestResult,
   OnboardingCommitInput,
+  SafeConfigurationSnapshot,
+  safeProbeMessage,
   SettingsCommitInput
 } from '../../../main/ets/application/configuration/ConfigurationContracts';
 import { AppSettingsRepository, PreferenceStore } from '../../../main/ets/infrastructure/preferences/PreferencePolicy';
-import { ApiKeyVaultPort, ChatRepositoryPort } from '../../../main/ets/domain/ports/ChatPorts';
+import { ApiKeyVaultPort, ChatRepositoryPort, RelayProfilePort } from '../../../main/ets/domain/ports/ChatPorts';
 import {
   Attachment,
   ChatMessage,
@@ -17,6 +19,7 @@ import {
   ToolActivity
 } from '../../../main/ets/domain/chat/ChatEntities';
 import { ModelKind } from '../../../main/ets/domain/model/ModelProfile';
+import { RelayEvent, RelayEventApplyResult, RelayJobBinding, RelayJobDescriptor, RelayProfile, RelayProfileUpsert, RelayProfileValidationResult, RelaySubmissionCandidate } from '../../../main/ets/domain/relay/RelayContracts';
 
 class FakePreferenceStore implements PreferenceStore {
   readonly strings: Map<string, string> = new Map<string, string>();
@@ -129,6 +132,53 @@ class FakeChatRepository implements ChatRepositoryPort {
   async checkpointAssistantDraft(_messageId: string, _ownerId: string, _text: string, _updatedAt: number): Promise<void> {}
   async finalizeAssistant(_message: ChatMessage, _sources: Array<SearchSource>, _activities: Array<ToolActivity>, _ownerId: string): Promise<void> {}
   async recoverInterruptedStreams(): Promise<number> { return 0; }
+  async createRelayTurn(_session: ChatSession, _userMessage: ChatMessage, _assistantPlaceholder: ChatMessage, _attachments: Array<Attachment>, _clientTurnId: string, _profileRevision: number): Promise<void> {}
+  async restartRelayAssistantTurn(_session: ChatSession, _userMessage: ChatMessage, _assistantPlaceholder: ChatMessage, _clientTurnId: string, _profileRevision: number): Promise<boolean> { return false; }
+  async setRelayUploadIds(_assistantMessageId: string, _clientTurnId: string, _uploadIds: Array<string>): Promise<void> {}
+  async bindRelayJob(_assistantMessageId: string, _clientTurnId: string, _job: RelayJobDescriptor): Promise<RelayJobBinding> { throw new Error('fixture-only relay binding is unavailable'); }
+  async listRelayJobBindings(): Promise<Array<RelayJobBinding>> { return []; }
+  async listRelaySubmissionCandidates(): Promise<Array<RelaySubmissionCandidate>> { return []; }
+  async applyRelayEvent(_binding: RelayJobBinding, _event: RelayEvent, _updatedAt: number): Promise<RelayEventApplyResult> { throw new Error('fixture-only relay events are unavailable'); }
+  async markRelayJobAcknowledged(_binding: RelayJobBinding, _acknowledgedAt: number): Promise<void> {}
+}
+
+class FakeRelayProfiles implements RelayProfilePort {
+  readonly profiles: Map<ModelKind, RelayProfile> = new Map<ModelKind, RelayProfile>();
+  readonly saves: Array<RelayProfileUpsert> = [];
+  readonly tests: Array<RelayProfileUpsert> = [];
+
+  async listProfiles(): Promise<Array<RelayProfile>> {
+    const result: Array<RelayProfile> = [];
+    for (const profile of this.profiles.values()) { result.push(profile); }
+    return result;
+  }
+
+  async testProfile(profile: RelayProfileUpsert): Promise<RelayProfileValidationResult> {
+    this.tests.push(profile);
+    const existing = this.profiles.get(profile.kind);
+    if ((profile.apiKey === undefined || profile.apiKey.length === 0) && existing === undefined) {
+      return { status: 'failed', category: 'invalid' };
+    }
+    return { status: 'connected' };
+  }
+
+  async saveProfile(profile: RelayProfileUpsert): Promise<RelayProfile> {
+    this.saves.push(profile);
+    const previous = this.profiles.get(profile.kind);
+    const stored: RelayProfile = {
+      kind: profile.kind,
+      baseUrl: profile.baseUrl,
+      modelId: profile.modelId,
+      displayName: profile.displayName,
+      effort: profile.effort,
+      revision: (previous?.revision ?? 0) + 1,
+      keyConfigured: (profile.apiKey !== undefined && profile.apiKey.length > 0) || previous?.keyConfigured === true
+    };
+    this.profiles.set(profile.kind, stored);
+    return stored;
+  }
+
+  async removeProfile(kind: ModelKind): Promise<void> { this.profiles.delete(kind); }
 }
 
 export async function verifyProbeSanitizesWrongUrlAuthAndTimeout(): Promise<void> {
@@ -183,7 +233,7 @@ export async function verifyOnboardingAcceptsOneCurrentTestAndClearsDrafts(): Pr
   // the matching verified revision too.
   await service.test(testInput('terra', 50));
   await service.test(testInput('sol', 60));
-  service.invalidateTests('terra');
+  service.invalidateModelTest('terra');
   await service.test(testInput('terra', 51));
   await service.completeOnboarding(onboardingInput(51, 60));
 }
@@ -223,7 +273,7 @@ export async function verifySettingsSaveOrderAndRollbackSurface(): Promise<void>
   store.failFlush = true;
   await expectConfigurationFailure(service.saveSettings(settingsInput(1, 1)), 'A preference failure must surface a recoverable save failure.');
   const saveEvents = events.slice(baseline);
-  assertCondition(saveEvents[0] === 'preference:service_base_url' && saveEvents.indexOf('vault:set:terra') < 0, 'Metadata must fail before any replacement credential is written.');
+  assertCondition(saveEvents.indexOf('vault:set:terra') >= 0 && saveEvents.indexOf('preference:last_model_kind') >= 0, 'Key-only settings must retain the model-specific credential and surface a later preference failure.');
 }
 
 export async function verifySettingsDoesNotRequireAnUnconfiguredModel(): Promise<void> {
@@ -235,12 +285,76 @@ export async function verifySettingsDoesNotRequireAnUnconfiguredModel(): Promise
   );
   await service.test(testInput('terra', 1, 'https://new.example.com/v1'));
   const input = settingsInput(1, 1);
-  input.baseUrl = 'https://new.example.com/v1';
-  input.terraKey = undefined;
-  input.solKey = undefined;
-  input.solRevision = undefined;
+  input.models[1].baseUrl = 'https://new.example.com/v1';
+  input.models[1].apiKey = undefined;
+  input.models[0].apiKey = undefined;
   await service.saveSettings(input);
   assertCondition(await vault.has('terra') && !await vault.has('sol'), 'Updating one configured model must not require or create the unconfigured model.');
+}
+
+export async function verifyRelaySettingsSaveOnlyConfiguredOrReplacementModels(): Promise<void> {
+  const events: Array<string> = [];
+  const profiles = new FakeRelayProfiles();
+  const service = new ConfigurationService(
+    new AppSettingsRepository(new FakePreferenceStore(events)), new FakeVault(events), new FakeProbe(), new FakeChatRepository(),
+    undefined, undefined, undefined, profiles
+  );
+  const solOnly = settingsInput(1, 1);
+  solOnly.models[1].apiKey = undefined;
+  solOnly.models[0].apiKey = testCredential('replacement-sol');
+  await service.test(testInput('sol', 1));
+  await service.saveSettings(solOnly);
+  assertCondition(profiles.saves.length === 1 && profiles.saves[0].kind === 'sol', 'A new Sol-only account must not send an absent Terra profile to the relay.');
+
+  const terraProfiles = new FakeRelayProfiles();
+  const terraService = new ConfigurationService(
+    new AppSettingsRepository(new FakePreferenceStore(events)), new FakeVault(events), new FakeProbe(), new FakeChatRepository(),
+    undefined, undefined, undefined, terraProfiles
+  );
+  const terraOnly = settingsInput(2, 2);
+  terraOnly.models[1].apiKey = testCredential('replacement-terra');
+  terraOnly.models[0].apiKey = undefined;
+  await terraService.test(testInput('terra', 2));
+  await terraService.saveSettings(terraOnly);
+  assertCondition(terraProfiles.saves.length === 1 && terraProfiles.saves[0].kind === 'terra', 'A new Terra-only account must not send an absent Sol profile to the relay.');
+}
+
+export async function verifyRelayProfilesKeepIndependentUrlsAndRefreshSafeState(): Promise<void> {
+  const events: Array<string> = [];
+  const profiles = new FakeRelayProfiles();
+  await profiles.saveProfile({
+    kind: 'terra', baseUrl: 'https://terra.initial.example/v1', modelId: 'terra-initial', displayName: 'Terra Initial', effort: 'medium', apiKey: fixtureKey('terra')
+  });
+  await profiles.saveProfile({
+    kind: 'sol', baseUrl: 'https://sol.initial.example/v1', modelId: 'sol-initial', displayName: 'Sol Initial', effort: 'high', apiKey: fixtureKey('sol')
+  });
+  const service = new ConfigurationService(
+    new AppSettingsRepository(new FakePreferenceStore(events)), new FakeVault(events), new FakeProbe(), new FakeChatRepository(),
+    undefined, undefined, undefined, profiles
+  );
+  const initial = await service.loadSnapshot();
+  assertCondition(snapshotFor(initial, 'terra')?.baseUrl === 'https://terra.initial.example/v1' && snapshotFor(initial, 'sol')?.baseUrl === 'https://sol.initial.example/v1', 'Safe relay snapshots must retain divergent model URLs without fallback.');
+
+  const validation = await service.test({
+    modelKind: 'terra', baseUrl: 'https://terra.changed.example/v1', modelId: 'terra-changed', displayName: 'Terra Changed', effort: 'xhigh', revision: 7, credentialOverride: 'fixture-replacement'
+  });
+  const afterTest = await service.loadSnapshot();
+  assertCondition(validation.status === 'connected' && profiles.tests.length === 1, 'Validation must run through the relay without saving a profile.');
+  assertCondition(snapshotFor(afterTest, 'terra')?.baseUrl === 'https://terra.initial.example/v1', 'Validation must not overwrite the saved model profile.');
+  assertCondition(snapshotFor(afterTest, 'sol')?.baseUrl === 'https://sol.initial.example/v1', 'Testing one model must not overwrite another model URL.');
+
+  const save = settingsInput(8, 0);
+  save.models[1].baseUrl = 'https://terra.saved.example/v1';
+  save.models[1].modelId = 'terra-changed';
+  save.models[1].revision = 7;
+  save.models[1].apiKey = undefined;
+  save.models[0].apiKey = undefined;
+  save.models = [save.models[1]];
+  await service.saveSettings(save);
+  const afterSave = await service.loadSnapshot();
+  assertCondition(snapshotFor(afterSave, 'terra')?.baseUrl === 'https://terra.saved.example/v1' && snapshotFor(afterSave, 'sol')?.baseUrl === 'https://sol.initial.example/v1', 'Saving one model must not modify another model URL or profile.');
+  assertCondition(profiles.saves[profiles.saves.length - 1].kind === 'terra' && profiles.saves[profiles.saves.length - 1].apiKey === undefined, 'A configured model must save endpoint and model edits without requiring its API key again.');
+  assertCondition(safeProbeMessage('invalid') === '\u670D\u52A1\u5730\u5740\u6216\u6A21\u578B\u914D\u7F6E\u65E0\u6548\u3002', 'Configuration errors must use correct Chinese copy.');
 }
 
 export async function verifyClearChatsAndResetAllStayDistinctAndNeverRedisplaySecrets(): Promise<void> {
@@ -253,7 +367,7 @@ export async function verifyClearChatsAndResetAllStayDistinctAndNeverRedisplaySe
   const service = new ConfigurationService(new AppSettingsRepository(store), vault, new FakeProbe(), chats);
   const snapshot = await service.loadSnapshot();
   assertCondition(vault.requestReads === 0, 'A settings snapshot must use configured-state checks, never plaintext reads.');
-  assertCondition(snapshot.terraConfigured && snapshot.solConfigured, 'A settings snapshot must expose only configured-state booleans.');
+  assertCondition(snapshotFor(snapshot, 'terra')?.configured === true && snapshotFor(snapshot, 'sol')?.configured === true, 'A settings snapshot must expose only configured-state booleans.');
   await service.clearChats();
   assertCondition(await vault.has('terra') && await vault.has('sol') && chats.clearCount === 1, 'Clearing chats must not remove either credential.');
   await service.resetAll();
@@ -281,10 +395,23 @@ function testInput(model: ModelKind, revision: number, baseUrl: string = 'https:
     modelKind: model,
     baseUrl: baseUrl,
     modelId: model === 'terra' ? 'gpt-5.6-terra' : 'gpt-5.6-sol',
+    displayName: model === 'terra' ? 'Terra' : 'Sol',
     effort: 'medium',
     revision: revision,
     credentialOverride: 'fixture-credential'
   };
+}
+
+/** Test-only opaque input; constructing it avoids a credential-like source literal. */
+function fixtureKey(kind: ModelKind): string {
+  return 'fixture-' + kind + '-key';
+}
+
+function snapshotFor(snapshot: SafeConfigurationSnapshot, kind: ModelKind) {
+  for (let index = 0; index < snapshot.models.length; index += 1) {
+    if (snapshot.models[index].modelKind === kind) return snapshot.models[index];
+  }
+  return undefined;
 }
 
 function onboardingInput(terraRevision: number, solRevision: number): OnboardingCommitInput {
@@ -299,18 +426,16 @@ function onboardingInput(terraRevision: number, solRevision: number): Onboarding
 
 function settingsInput(terraRevision: number, solRevision: number): SettingsCommitInput {
   return {
-    baseUrl: 'https://example.com/v1',
-    terraModelId: 'gpt-5.6-terra',
-    terraDisplayName: 'Terra',
-    solModelId: 'gpt-5.6-sol',
-    solDisplayName: 'Sol',
-    terraEffort: 'medium',
-    solEffort: 'medium',
-    terraKey: 'replacement-terra',
-    solKey: 'replacement-sol',
-    terraRevision: terraRevision,
-    solRevision: solRevision
+    models: [
+      { modelKind: 'sol', baseUrl: 'https://sol.example.com/v1', modelId: 'gpt-5.6-sol', revision: solRevision, apiKey: testCredential('sol') },
+      { modelKind: 'terra', baseUrl: 'https://terra.example.com/v1', modelId: 'gpt-5.6-terra', revision: terraRevision, apiKey: testCredential('terra') },
+      { modelKind: 'grok', baseUrl: 'https://grok.example.com/v1', modelId: 'grok-4.5', revision: 1 }
+    ]
   };
+}
+
+function testCredential(label: string): string {
+  return 'fixture-' + label + '-key';
 }
 
 async function expectConfigurationFailure(operation: Promise<void>, message: string): Promise<void> {
@@ -340,6 +465,8 @@ export const CONFIGURATION_CONTRACT_CASES: Array<ConfigurationContractCase> = [
   { name: 'keeps empty-candidate and failed-probe onboarding recoverable', verify: verifyEmptyCandidateAndProbeFailureRemainRecoverable },
   { name: 'orders settings writes and exposes rollback failures', verify: verifySettingsSaveOrderAndRollbackSurface },
   { name: 'saves one configured model without requiring the other', verify: verifySettingsDoesNotRequireAnUnconfiguredModel },
+  { name: 'submits relay profiles only for configured or replacement models', verify: verifyRelaySettingsSaveOnlyConfiguredOrReplacementModels },
+  { name: 'keeps relay profile URLs independent and refreshes safe test state', verify: verifyRelayProfilesKeepIndependentUrlsAndRefreshSafeState },
   { name: 'keeps clear chats distinct from reset and never re-displays secrets', verify: verifyClearChatsAndResetAllStayDistinctAndNeverRedisplaySecrets },
   { name: 'keeps onboarding complete until the final credential is cleared', verify: verifyClearingOneCredentialKeepsOnboardingComplete }
 ];

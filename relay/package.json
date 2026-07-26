@@ -1,0 +1,44 @@
+{
+  "name": "harmony-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Durable, privacy-preserving relay for Harmony AI chat jobs.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.14.0",
+    "npm": ">=10.0.0"
+  },
+  "scripts": {
+    "dev:api": "tsx watch src/api.ts",
+    "dev:worker": "tsx watch src/worker.ts",
+    "migrate": "tsx src/migrate.ts",
+    "start:migrate": "node dist/migrate.js",
+    "start:api": "node dist/api.js",
+    "start:worker": "node dist/worker.js",
+    "build": "tsc -p tsconfig.build.json",
+    "lint": "eslint src test --max-warnings=0",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run test/unit",
+    "test:integration": "node scripts/run-postgres-integration.mjs",
+    "test:runtime": "npm run build && node scripts/check-production-runtime.mjs"
+  },
+  "dependencies": {
+    "@fastify/rate-limit": "10.3.0",
+    "argon2": "0.41.1",
+    "fastify": "5.10.0",
+    "pg": "8.12.0",
+    "undici": "6.28.0",
+    "zod": "3.23.8"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.8.0",
+    "@types/node": "20.14.12",
+    "@types/pg": "8.11.6",
+    "eslint": "9.8.0",
+    "globals": "15.9.0",
+    "tsx": "4.16.2",
+    "typescript": "5.5.4",
+    "typescript-eslint": "8.0.0",
+    "vitest": "2.0.5"
+  }
+}

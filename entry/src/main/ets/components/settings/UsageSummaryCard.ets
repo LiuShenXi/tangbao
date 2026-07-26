@@ -67,6 +67,7 @@ export struct UsageSummaryCard {
       } else {
         this.modelUsage(usageDisplayRows(this.summary)[0])
         this.modelUsage(usageDisplayRows(this.summary)[1])
+        this.modelUsage(usageDisplayRows(this.summary)[2])
       }
     }
     .width('100%')

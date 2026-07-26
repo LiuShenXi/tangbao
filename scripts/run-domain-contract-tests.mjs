@@ -49,6 +49,14 @@ Module._load = function loadArkTsKit(request, parent, isMain) {
   if (request === '@kit.PerformanceAnalysisKit') {
     return { hilog: { debug() {}, info() {}, warn() {}, error() {}, fatal() {}, isLoggable() { return false; } } };
   }
+  if (request === '@kit.NetworkKit') {
+    return {
+      http: {
+        RequestMethod: { GET: 0, POST: 1, PUT: 2, DELETE: 3 },
+        createHttp() { throw new Error('NetworkKit must not be used by a fake-backed domain contract case.'); }
+      }
+    };
+  }
   return originalLoad.call(this, request, parent, isMain);
 };
 Module._extensions['.ets'] = (module, filename) => {

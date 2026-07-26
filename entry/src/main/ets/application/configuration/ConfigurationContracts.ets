@@ -1,5 +1,21 @@
 import { ModelKind, ReasoningEffort } from '../../domain/model/ModelProfile';
 
+/** First-release account registration: success creates a signed-in relay session immediately. */
+export interface RelayRegistrationInput {
+  email: string;
+  password: string;
+}
+
+export interface RelayLoginInput {
+  email: string;
+  password: string;
+}
+
+/** Success proves only an authenticated relay session, never its token or id. */
+export interface RelayAuthenticationOutcome {
+  signedIn: true;
+}
+
 /** UI-safe connection states. Credential values never appear in this contract. */
 export type ConnectionStatus = 'idle' | 'testing' | 'connected' | 'failed';
 
@@ -10,6 +26,7 @@ export interface ConnectionTestInput {
   modelKind: ModelKind;
   baseUrl: string;
   modelId: string;
+  displayName: string;
   effort: ReasoningEffort;
   /** A fresh field revision from the page; it contains no secret material. */
   revision: number;
@@ -29,15 +46,25 @@ export interface ConnectionProbePort {
 }
 
 export interface SafeConfigurationSnapshot {
+  models: Array<SafeModelConfiguration>;
+}
+
+/** Safe server projection. Base URL and model ID are bundled defaults, not editable text fields. */
+export interface SafeModelConfiguration {
+  modelKind: ModelKind;
   baseUrl: string;
-  terraModelId: string;
-  terraDisplayName: string;
-  solModelId: string;
-  solDisplayName: string;
-  terraEffort: ReasoningEffort;
-  solEffort: ReasoningEffort;
-  terraConfigured: boolean;
-  solConfigured: boolean;
+  modelId: string;
+  configured: boolean;
+}
+
+/** API keys are request-only values and are cleared from the page after save. */
+export interface ModelSettingsInput {
+  modelKind: ModelKind;
+  baseUrl: string;
+  modelId: string;
+  /** The card revision that successfully completed validation. */
+  revision: number;
+  apiKey?: string;
 }
 
 export interface OnboardingCommitInput {
@@ -50,19 +77,7 @@ export interface OnboardingCommitInput {
 }
 
 export interface SettingsCommitInput {
-  baseUrl: string;
-  terraModelId: string;
-  terraDisplayName: string;
-  solModelId: string;
-  solDisplayName: string;
-  terraEffort: ReasoningEffort;
-  solEffort: ReasoningEffort;
-  /** An empty field means retain the currently configured credential. */
-  terraKey?: string;
-  solKey?: string;
-  /** Undefined means no endpoint/model/credential field was edited. */
-  terraRevision?: number;
-  solRevision?: number;
+  models: Array<ModelSettingsInput>;
 }
 
 export class ConfigurationFailure extends Error {
@@ -77,27 +92,27 @@ export class ConfigurationFailure extends Error {
 export function safeProbeMessage(category: ConnectionFailureCategory): string {
   switch (category) {
     case 'auth':
-      return '认证未通过，请检查该模型的密钥。';
+      return '\u8BA4\u8BC1\u672A\u901A\u8FC7\uFF0C\u8BF7\u68C0\u67E5\u8BE5\u6A21\u578B\u7684 API \u5BC6\u94A5\u3002';
     case 'timeout':
-      return '连接超时，请检查网络后重试。';
+      return '\u8FDE\u63A5\u8D85\u65F6\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u91CD\u8BD5\u3002';
     case 'invalid':
-      return '服务地址或模型配置无效。';
+      return '\u670D\u52A1\u5730\u5740\u6216\u6A21\u578B\u914D\u7F6E\u65E0\u6548\u3002';
     case 'unavailable':
-      return '服务暂不可用，请稍后重试。';
+      return '\u670D\u52A1\u6682\u4E0D\u53EF\u7528\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002';
     case 'network':
-      return '无法连接到服务，请检查网络和服务地址。';
+      return '\u65E0\u6CD5\u8FDE\u63A5\u5230\u670D\u52A1\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u548C\u670D\u52A1\u5730\u5740\u3002';
   }
 }
 
 function messageForConfigurationFailure(code: 'not_tested' | 'save_failed' | 'invalid_draft' | 'service_unavailable'): string {
   if (code === 'not_tested') {
-    return '请先测试并通过至少一个已填写模型的当前连接。';
+    return '\u8BF7\u5148\u6D4B\u8BD5\u5E76\u901A\u8FC7\u81F3\u5C11\u4E00\u4E2A\u5DF2\u586B\u5199\u6A21\u578B\u7684\u5F53\u524D\u8FDE\u63A5\u3002';
   }
   if (code === 'invalid_draft') {
-    return '请检查服务地址、模型信息和密钥输入。';
+    return '\u8BF7\u68C0\u67E5\u670D\u52A1\u5730\u5740\u3001\u6A21\u578B\u4FE1\u606F\u548C API \u5BC6\u94A5\u8F93\u5165\u3002';
   }
   if (code === 'service_unavailable') {
-    return '配置服务尚未准备好，请稍后重试。';
+    return '\u914D\u7F6E\u670D\u52A1\u5C1A\u672A\u51C6\u5907\u597D\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002';
   }
-  return '配置未能完整保存。请保留当前输入并重试。';
+  return '\u914D\u7F6E\u672A\u80FD\u5B8C\u6574\u4FDD\u5B58\u3002\u8BF7\u4FDD\u7559\u5F53\u524D\u8F93\u5165\u5E76\u91CD\u8BD5\u3002';
 }

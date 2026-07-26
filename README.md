@@ -207,6 +207,29 @@ global OHPM installation or persist environment changes. Replace
 .\scripts\build.ps1 -Task all -DevEcoStudioHome '<DevEcoStudio>'
 ```
 
+## Temporary debug relay ingress
+
+For an authorized, temporary end-to-end relay test only, inject the deployment
+HTTPS ingress at build time. This is not a Settings value and does not start a
+tunnel or relay service:
+
+```powershell
+.\scripts\build.ps1 -Task assembleApp -RelayIngress 'https://relay.example.test' -DevEcoStudioHome '<DevEcoStudio>'
+```
+
+`-RelayIngress` accepts only an HTTPS origin/path without credentials, query,
+or fragment. The helper generates an ignored ArkTS file before the build and
+always restores its unconfigured default in `finally`; the temporary ingress
+is therefore present only in the resulting HAP, never in a tracked source
+file or normal build. Do not pass a secret or commit the generated file.
+
+For a local TLS debugging route whose private CA is not in the emulator system
+store, add `-RelayCaPemPath '<temporary PEM path>'` with `-RelayIngress`. The
+helper reads one local PEM certificate without printing it, rejects missing,
+chained, malformed, or over-8,000-byte inputs, and clears the generated CA
+value in the same `finally` cleanup. This is debug-only; normal and production
+builds use the system trust store only.
+
 ## macOS build and own-phone install
 
 On Apple Silicon macOS, use `scripts/build-macos.sh`. It accepts either the

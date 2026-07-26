@@ -1,47 +1,49 @@
-import {
-  AppRoute,
-  LIGHT_PALETTE,
-  scaledTextSize,
-  TangbaoPalette,
-  TangbaoTokens
-} from '../design/DesignTokens';
-import { ConnectionStatus, ConnectionTestResult } from '../application/configuration/ConfigurationContracts';
+import { AppRoute, LIGHT_PALETTE, scaledTextSize, TangbaoPalette, TangbaoTokens } from '../design/DesignTokens';
 import { ConfigurationPageService, getConfigurationPageService } from '../application/configuration/ApplicationRuntime';
-import { ReasoningEffort } from '../domain/model/ModelProfile';
+import { ConnectionStatus, ConnectionTestInput, ModelSettingsInput } from '../application/configuration/ConfigurationContracts';
+import { ModelKind, displayModelName } from '../domain/model/ModelProfile';
 import { TokenUsageSummary, emptyTokenUsageSummary } from '../domain/usage/TokenUsagePolicy';
 import { UsageSummaryCard } from '../components/settings/UsageSummaryCard';
 import { promptAction } from '@kit.ArkUI';
 
+/**
+ * Each card keeps the entire user decision loop together: edit, validate,
+ * inspect the safe result, then save that exact model. No card needs a page
+ * footer action to become usable.
+ */
 @Component
 export struct SettingsPage {
   @Prop palette: TangbaoPalette = LIGHT_PALETTE;
   @Prop systemFontScale: number = 1;
   @Link reducedMotion: boolean;
   @Link currentRoute: AppRoute;
-  @State baseUrl: string = '';
-  @State terraModelId: string = '';
-  @State terraDisplayName: string = '';
+  @State solBaseUrl: string = '';
+  @State terraBaseUrl: string = '';
+  @State grokBaseUrl: string = '';
   @State solModelId: string = '';
-  @State solDisplayName: string = '';
-  @State terraEffort: ReasoningEffort = 'medium';
-  @State solEffort: ReasoningEffort = 'medium';
-  @State terraKey: string = '';
+  @State terraModelId: string = '';
+  @State grokModelId: string = '';
   @State solKey: string = '';
-  @State terraConfigured: boolean = false;
+  @State terraKey: string = '';
+  @State grokKey: string = '';
   @State solConfigured: boolean = false;
-  @State terraStatus: ConnectionStatus = 'idle';
-  @State solStatus: ConnectionStatus = 'idle';
-  @State terraMessage: string = '';
-  @State solMessage: string = '';
+  @State terraConfigured: boolean = false;
+  @State grokConfigured: boolean = false;
+  @State solTestStatus: ConnectionStatus = 'idle';
+  @State terraTestStatus: ConnectionStatus = 'idle';
+  @State grokTestStatus: ConnectionStatus = 'idle';
+  @State solTestMessage: string = '';
+  @State terraTestMessage: string = '';
+  @State grokTestMessage: string = '';
+  @State solRevision: number = 1;
+  @State terraRevision: number = 1;
+  @State grokRevision: number = 1;
+  @State activeAction: string = '';
   @State formMessage: string = '';
-  @State saving: boolean = false;
-  @State terraRevision: number = 0;
-  @State solRevision: number = 0;
-  @State terraNeedsTest: boolean = false;
-  @State solNeedsTest: boolean = false;
   @State usageSummary: TokenUsageSummary = emptyTokenUsageSummary();
   @State usageLoading: boolean = false;
   @State usageMessage: string = '';
+  @State signingOut: boolean = false;
   private clearerToken: number = 0;
 
   aboutToAppear(): void {
@@ -50,44 +52,31 @@ export struct SettingsPage {
       this.formMessage = '配置服务正在准备，请稍后重试。';
       return;
     }
-    this.clearerToken = service.registerSensitiveDraftClearer(() => this.clearSensitiveFields());
-    this.loadSnapshot(service);
-    this.loadUsageSummary(service);
+    this.clearerToken = service.registerSensitiveDraftClearer(() => this.clearSensitiveDraft());
+    void this.loadSnapshot(service);
+    void this.loadUsageSummary(service);
   }
 
   aboutToDisappear(): void {
-    this.clearSensitiveFields();
+    this.clearSensitiveDraft();
     const service = this.service();
-    if (service !== undefined && this.clearerToken > 0) {
-      service.unregisterSensitiveDraftClearer(this.clearerToken);
-    }
+    if (service !== undefined && this.clearerToken > 0) service.unregisterSensitiveDraftClearer(this.clearerToken);
     this.clearerToken = 0;
   }
 
-  private service(): ConfigurationPageService | undefined {
-    return getConfigurationPageService();
-  }
+  private service(): ConfigurationPageService | undefined { return getConfigurationPageService(); }
 
   private async loadSnapshot(service: ConfigurationPageService): Promise<void> {
     try {
       const snapshot = await service.loadSnapshot();
-      this.baseUrl = snapshot.baseUrl;
-      this.terraModelId = snapshot.terraModelId;
-      this.terraDisplayName = snapshot.terraDisplayName;
-      this.solModelId = snapshot.solModelId;
-      this.solDisplayName = snapshot.solDisplayName;
-      this.terraEffort = snapshot.terraEffort;
-      this.solEffort = snapshot.solEffort;
-      this.terraConfigured = snapshot.terraConfigured;
-      this.solConfigured = snapshot.solConfigured;
-      this.terraKey = '';
-      this.solKey = '';
-      this.terraNeedsTest = false;
-      this.solNeedsTest = false;
-      this.terraStatus = 'idle';
-      this.solStatus = 'idle';
+      for (let index = 0; index < snapshot.models.length; index += 1) {
+        const model = snapshot.models[index];
+        this.replaceBaseUrl(model.modelKind, model.baseUrl);
+        this.replaceModelId(model.modelKind, model.modelId);
+        this.setConfigured(model.modelKind, model.configured);
+      }
     } catch (_) {
-      this.formMessage = '无法读取设置，请稍后重试。';
+      this.formMessage = '无法读取模型配置，请稍后重试。';
     }
   }
 
@@ -97,188 +86,254 @@ export struct SettingsPage {
     try {
       this.usageSummary = await service.loadUsageSummary();
     } catch (_) {
-      // A reporting read must not hide settings or imply a provider failure.
       this.usageMessage = '暂时无法汇总本地用量，请稍后再试。';
     } finally {
       this.usageLoading = false;
     }
   }
 
-  private clearSensitiveFields(): void {
-    this.terraKey = '';
+  private clearSensitiveDraft(): void {
     this.solKey = '';
-    this.markBothForTest();
+    this.terraKey = '';
+    this.grokKey = '';
   }
 
-  private markBothForTest(): void {
-    this.terraRevision += 1;
-    this.solRevision += 1;
-    this.terraNeedsTest = true;
-    this.solNeedsTest = true;
-    this.terraStatus = 'idle';
-    this.solStatus = 'idle';
-    this.terraMessage = '';
-    this.solMessage = '';
-    const service = this.service();
-    if (service !== undefined) {
-      service.invalidateTests();
-    }
+  private baseUrlFor(model: ModelKind): string {
+    if (model === 'sol') return this.solBaseUrl;
+    if (model === 'terra') return this.terraBaseUrl;
+    return this.grokBaseUrl;
   }
 
-  private markModelForTest(model: 'terra' | 'sol'): void {
-    if (model === 'terra') {
-      this.terraRevision += 1;
-      this.terraNeedsTest = true;
-      this.terraStatus = 'idle';
-      this.terraMessage = '';
-    } else {
-      this.solRevision += 1;
-      this.solNeedsTest = true;
-      this.solStatus = 'idle';
-      this.solMessage = '';
-    }
-    const service = this.service();
-    if (service !== undefined) {
-      service.invalidateTests(model);
-    }
+  private replaceBaseUrl(model: ModelKind, value: string): void {
+    if (model === 'sol') this.solBaseUrl = value;
+    else if (model === 'terra') this.terraBaseUrl = value;
+    else this.grokBaseUrl = value;
   }
 
-  private async testModel(model: 'terra' | 'sol'): Promise<void> {
-    const service = this.service();
-    if (service === undefined) {
-      this.formMessage = '配置服务正在准备，请稍后重试。';
-      return;
-    }
-    const revision = model === 'terra' ? this.terraRevision : this.solRevision;
-    if (model === 'terra') {
-      this.terraStatus = 'testing';
-      this.terraMessage = '';
-    } else {
-      this.solStatus = 'testing';
-      this.solMessage = '';
-    }
-    const result = await service.test({
+  private setBaseUrl(model: ModelKind, value: string): void {
+    this.replaceBaseUrl(model, value);
+    this.invalidateValidation(model);
+  }
+
+  private modelIdFor(model: ModelKind): string {
+    if (model === 'sol') return this.solModelId;
+    if (model === 'terra') return this.terraModelId;
+    return this.grokModelId;
+  }
+
+  private replaceModelId(model: ModelKind, value: string): void {
+    if (model === 'sol') this.solModelId = value;
+    else if (model === 'terra') this.terraModelId = value;
+    else this.grokModelId = value;
+  }
+
+  private setModelId(model: ModelKind, value: string): void {
+    this.replaceModelId(model, value);
+    this.invalidateValidation(model);
+  }
+
+  private keyFor(model: ModelKind): string {
+    if (model === 'sol') return this.solKey;
+    if (model === 'terra') return this.terraKey;
+    return this.grokKey;
+  }
+
+  private setKey(model: ModelKind, value: string): void {
+    if (model === 'sol') this.solKey = value;
+    else if (model === 'terra') this.terraKey = value;
+    else this.grokKey = value;
+    this.invalidateValidation(model);
+  }
+
+  private clearKey(model: ModelKind): void {
+    if (model === 'sol') this.solKey = '';
+    else if (model === 'terra') this.terraKey = '';
+    else this.grokKey = '';
+  }
+
+  private configuredFor(model: ModelKind): boolean {
+    if (model === 'sol') return this.solConfigured;
+    if (model === 'terra') return this.terraConfigured;
+    return this.grokConfigured;
+  }
+
+  private setConfigured(model: ModelKind, value: boolean): void {
+    if (model === 'sol') this.solConfigured = value;
+    else if (model === 'terra') this.terraConfigured = value;
+    else this.grokConfigured = value;
+  }
+
+  private validationStatusFor(model: ModelKind): ConnectionStatus {
+    if (model === 'sol') return this.solTestStatus;
+    if (model === 'terra') return this.terraTestStatus;
+    return this.grokTestStatus;
+  }
+
+  private setValidationStatus(model: ModelKind, value: ConnectionStatus): void {
+    if (model === 'sol') this.solTestStatus = value;
+    else if (model === 'terra') this.terraTestStatus = value;
+    else this.grokTestStatus = value;
+  }
+
+  private validationMessageFor(model: ModelKind): string {
+    if (model === 'sol') return this.solTestMessage;
+    if (model === 'terra') return this.terraTestMessage;
+    return this.grokTestMessage;
+  }
+
+  private setValidationMessage(model: ModelKind, value: string): void {
+    if (model === 'sol') this.solTestMessage = value;
+    else if (model === 'terra') this.terraTestMessage = value;
+    else this.grokTestMessage = value;
+  }
+
+  private revisionFor(model: ModelKind): number {
+    if (model === 'sol') return this.solRevision;
+    if (model === 'terra') return this.terraRevision;
+    return this.grokRevision;
+  }
+
+  private invalidateValidation(model: ModelKind): void {
+    if (model === 'sol') this.solRevision += 1;
+    else if (model === 'terra') this.terraRevision += 1;
+    else this.grokRevision += 1;
+    this.setValidationStatus(model, 'idle');
+    this.setValidationMessage(model, '');
+  }
+
+  private configuredPlaceholder(model: ModelKind): string {
+    return this.configuredFor(model) ? '留空则保留服务端已保存的密钥' : '输入 API 密钥';
+  }
+
+  private isTesting(model: ModelKind): boolean { return this.activeAction === 'test-' + model; }
+  private isSaving(model: ModelKind): boolean { return this.activeAction === 'save-' + model; }
+  private isBusy(): boolean { return this.activeAction.length > 0; }
+
+  private canTest(model: ModelKind): boolean {
+    return this.baseUrlFor(model).trim().length > 0 && this.modelIdFor(model).trim().length > 0 &&
+      (this.configuredFor(model) || this.keyFor(model).trim().length > 0);
+  }
+
+  private testInput(model: ModelKind): ConnectionTestInput {
+    return {
       modelKind: model,
-      baseUrl: this.baseUrl,
-      modelId: model === 'terra' ? this.terraModelId : this.solModelId,
-      effort: model === 'terra' ? this.terraEffort : this.solEffort,
-      revision: revision,
-      credentialOverride: model === 'terra'
-        ? (this.terraKey.length > 0 ? this.terraKey : undefined)
-        : (this.solKey.length > 0 ? this.solKey : undefined)
-    });
-    if (revision !== (model === 'terra' ? this.terraRevision : this.solRevision)) {
-      return;
-    }
-    this.applyTestResult(model, result);
+      baseUrl: this.baseUrlFor(model),
+      modelId: this.modelIdFor(model),
+      displayName: this.modelIdFor(model),
+      effort: 'medium',
+      revision: this.revisionFor(model),
+      credentialOverride: this.keyFor(model)
+    };
   }
 
-  private applyTestResult(model: 'terra' | 'sol', result: ConnectionTestResult): void {
-    if (model === 'terra') {
-      this.terraStatus = result.status;
-      this.terraMessage = result.message;
-    } else {
-      this.solStatus = result.status;
-      this.solMessage = result.message;
-    }
+  private saveInput(model: ModelKind): ModelSettingsInput {
+    return {
+      modelKind: model,
+      baseUrl: this.baseUrlFor(model),
+      modelId: this.modelIdFor(model),
+      revision: this.revisionFor(model),
+      apiKey: this.keyFor(model)
+    };
   }
 
-  private statusLabel(status: ConnectionStatus, message: string): string {
-    if (status === 'testing') {
-      return '正在测试连接…';
-    }
-    if (status === 'connected') {
-      return '已连接';
-    }
-    if (status === 'failed') {
-      return message;
-    }
-    return '尚未测试';
-  }
-
-  private async save(): Promise<void> {
+  private async validateProfile(model: ModelKind): Promise<void> {
     const service = this.service();
     if (service === undefined) {
-      this.formMessage = '配置服务正在准备，请稍后重试。';
+      this.setValidationStatus(model, 'failed');
+      this.setValidationMessage(model, '配置服务正在准备，请稍后重试。');
       return;
     }
-    this.formMessage = '';
-    this.saving = true;
+    if (!this.canTest(model)) {
+      this.setValidationStatus(model, 'failed');
+      this.setValidationMessage(model, this.configuredFor(model) ? '请填写服务地址和模型 ID。' : '请填写服务地址、模型 ID 和 API 密钥。');
+      return;
+    }
+    this.activeAction = 'test-' + model;
+    this.setValidationStatus(model, 'testing');
+    this.setValidationMessage(model, '正在验证配置…');
     try {
-      await service.saveSettings({
-        baseUrl: this.baseUrl,
-        terraModelId: this.terraModelId,
-        terraDisplayName: this.terraDisplayName,
-        solModelId: this.solModelId,
-        solDisplayName: this.solDisplayName,
-        terraEffort: this.terraEffort,
-        solEffort: this.solEffort,
-        terraKey: this.terraKey,
-        solKey: this.solKey,
-        terraRevision: this.terraNeedsTest ? this.terraRevision : undefined,
-        solRevision: this.solNeedsTest ? this.solRevision : undefined
-      });
+      const result = await service.test(this.testInput(model));
+      this.setValidationStatus(model, result.status);
+      if (result.status === 'connected') {
+        this.setValidationMessage(model, this.configuredFor(model) ? '验证成功，点击保存配置。' : '验证成功，点击保存并开始聊天。');
+      } else {
+        this.setValidationMessage(model, result.message);
+      }
+    } catch (_) {
+      this.setValidationStatus(model, 'failed');
+      this.setValidationMessage(model, '验证未完成，请稍后重试。');
+    } finally {
+      this.activeAction = '';
+    }
+  }
+
+  private async saveProfile(model: ModelKind): Promise<void> {
+    if (this.validationStatusFor(model) !== 'connected') {
+      this.setValidationStatus(model, 'failed');
+      this.setValidationMessage(model, '请先验证配置。');
+      return;
+    }
+    const service = this.service();
+    if (service === undefined) {
+      this.setValidationStatus(model, 'failed');
+      this.setValidationMessage(model, '配置服务正在准备，请稍后重试。');
+      return;
+    }
+    const enterChat = !this.hasAnyConfigured();
+    this.activeAction = 'save-' + model;
+    try {
+      await service.saveSettings({ models: [this.saveInput(model)] });
+      this.clearKey(model);
       await this.loadSnapshot(service);
       await this.loadUsageSummary(service);
-      AppStorage.setOrCreate('tangbao.bootstrap.phase', this.terraConfigured || this.solConfigured ? 'ready' : 'needsOnboarding');
-    } catch (error) {
-      this.formMessage = error instanceof Error ? error.message : '设置未能保存，请重试。';
+      this.setValidationStatus(model, 'connected');
+      this.setValidationMessage(model, enterChat ? '已保存，正在打开聊天。' : '已保存。');
+      if (enterChat) {
+        this.currentRoute = 'chat';
+      }
+    } catch (_) {
+      this.setValidationStatus(model, 'failed');
+      this.setValidationMessage(model, '保存未完成，请重新验证后再试。');
     } finally {
-      this.saving = false;
+      this.activeAction = '';
     }
   }
 
-  private async confirmClearKey(model: 'terra' | 'sol'): Promise<void> {
-    const response: promptAction.ShowDialogSuccessResponse = await this.getUIContext().getPromptAction().showDialog({
-      title: '清除 ' + (model === 'terra' ? 'Terra' : 'Sol') + ' 密钥？',
-      message: '清除后该模型无法发送请求，需重新输入并测试。',
-      buttons: [{ text: '取消', color: this.palette.textSecondary }, { text: '清除', color: this.palette.accent }]
-    });
-    if (response.index !== 1) {
-      return;
-    }
-    const service = this.service();
-    if (service === undefined) {
-      return;
-    }
-    try {
-      await service.clearModelCredential(model);
-      await this.loadSnapshot(service);
-      AppStorage.setOrCreate('tangbao.bootstrap.phase', this.terraConfigured || this.solConfigured ? 'ready' : 'needsOnboarding');
-    } catch (error) {
-      this.formMessage = error instanceof Error ? error.message : '无法清除密钥。';
-    }
+  private hasAnyConfigured(): boolean {
+    return this.solConfigured || this.terraConfigured || this.grokConfigured;
+  }
+
+  private validationCopy(model: ModelKind): string {
+    const message = this.validationMessageFor(model);
+    if (message.length > 0) return message;
+    return this.configuredFor(model) ? '已保存。留空 API 密钥会继续使用服务端密钥。' : '填写后先验证，再保存并启用。';
   }
 
   private async confirmClearChats(): Promise<void> {
     const response: promptAction.ShowDialogSuccessResponse = await this.getUIContext().getPromptAction().showDialog({
       title: '清空全部聊天数据？',
-      message: '这会删除本地会话、消息与附件缓存，不会删除已配置的密钥。',
+      message: '这会删除本地会话、消息与附件缓存，不会删除已经配置的 API 密钥。',
       buttons: [{ text: '取消', color: this.palette.textSecondary }, { text: '清空聊天', color: this.palette.accent }]
     });
-    if (response.index !== 1) {
-      return;
-    }
+    if (response.index !== 1) return;
     try {
       const service = this.service();
       if (service !== undefined) {
         await service.clearChats();
         await this.loadUsageSummary(service);
       }
-    } catch (error) {
-      this.formMessage = error instanceof Error ? error.message : '无法清空聊天数据。';
+    } catch (_) {
+      this.formMessage = '无法清空聊天数据。';
     }
   }
 
   private async confirmResetAll(): Promise<void> {
     const response: promptAction.ShowDialogSuccessResponse = await this.getUIContext().getPromptAction().showDialog({
-      title: '重置全部应用配置？',
-      message: '这会删除两个已配置密钥、非敏感设置和本地聊天数据，并返回配置引导。',
+      title: '退出登录并重置本地数据？',
+      message: '这会退出当前账户，清除本地非敏感设置和本地聊天数据。',
       buttons: [{ text: '取消', color: this.palette.textSecondary }, { text: '重置全部', color: this.palette.accent }]
     });
-    if (response.index !== 1) {
-      return;
-    }
+    if (response.index !== 1) return;
     try {
       const service = this.service();
       if (service !== undefined) {
@@ -288,119 +343,133 @@ export struct SettingsPage {
       }
       AppStorage.setOrCreate('tangbao.bootstrap.phase', 'needsOnboarding');
       this.currentRoute = 'onboarding';
-    } catch (error) {
-      this.formMessage = error instanceof Error ? error.message : '无法完成重置。';
+    } catch (_) {
+      this.formMessage = '无法完成重置。';
+    }
+  }
+
+  private async confirmSignOut(): Promise<void> {
+    const response: promptAction.ShowDialogSuccessResponse = await this.getUIContext().getPromptAction().showDialog({
+      title: '退出登录？',
+      message: '退出登录会移除本机可用的登录会话，不会删除本地聊天数据。',
+      buttons: [{ text: '取消', color: this.palette.textSecondary }, { text: '退出登录', color: this.palette.accent }]
+    });
+    if (response.index !== 1) return;
+    const service = this.service();
+    if (service === undefined) {
+      this.formMessage = '账户服务正在准备，请稍后重试。';
+      return;
+    }
+    this.signingOut = true;
+    this.formMessage = '';
+    try {
+      await service.signOut();
+      this.clearSensitiveDraft();
+      AppStorage.setOrCreate('tangbao.bootstrap.phase', 'needsOnboarding');
+      this.currentRoute = 'onboarding';
+    } catch (_) {
+      this.formMessage = '退出登录暂未完成，请稍后重试。';
+    } finally {
+      this.signingOut = false;
     }
   }
 
   @Builder
-  private effortPicker(model: 'terra' | 'sol'): void {
-    Row({ space: TangbaoTokens.space.xs }) {
-      Button('标准')
-        .backgroundColor((model === 'terra' ? this.terraEffort : this.solEffort) === 'medium' ? this.palette.primarySoft : this.palette.surfaceMuted)
-        .fontColor(this.palette.primary)
-        .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
+  private validationStatus(model: ModelKind): void {
+    Text(this.validationCopy(model))
+      .width('100%')
+      .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
+      .fontColor(this.validationStatusFor(model) === 'failed' ? this.palette.accent : (this.validationStatusFor(model) === 'connected' ? this.palette.primary : this.palette.textSecondary))
+      .accessibilityText(this.validationCopy(model))
+  }
+
+  @Builder
+  private profileCard(model: ModelKind): void {
+    Column({ space: TangbaoTokens.space.sm }) {
+      Text('模型 ID').fontColor(this.palette.textPrimary)
+      TextInput({ text: this.modelIdFor(model), placeholder: displayModelName(model) })
+        .type(InputType.Normal)
+        .enableAutoFill(false)
+        .maxLength(128)
         .height(TangbaoTokens.control.minimumTouchTarget)
-        .borderRadius(TangbaoTokens.radius.chip)
-        .accessibilityText((model === 'terra' ? 'Terra' : 'Sol') + ' 标准思考强度')
-        .onClick(() => { if (model === 'terra') { this.terraEffort = 'medium'; } else { this.solEffort = 'medium'; } })
-      Button('深入')
-        .backgroundColor((model === 'terra' ? this.terraEffort : this.solEffort) === 'high' ? this.palette.primarySoft : this.palette.surfaceMuted)
-        .fontColor(this.palette.primary)
-        .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
+        .enabled(!this.isBusy())
+        .accessibilityText(displayModelName(model) + ' 模型 ID')
+        .onChange((value: string): void => this.setModelId(model, value))
+      Text('服务 Base URL').fontColor(this.palette.textPrimary)
+      TextInput({ text: this.baseUrlFor(model), placeholder: 'https://api.monasapi.com/v1' })
+        .type(InputType.Normal)
+        .enableAutoFill(false)
+        .maxLength(512)
         .height(TangbaoTokens.control.minimumTouchTarget)
-        .borderRadius(TangbaoTokens.radius.chip)
-        .accessibilityText((model === 'terra' ? 'Terra' : 'Sol') + ' 深入思考强度')
-        .onClick(() => { if (model === 'terra') { this.terraEffort = 'high'; } else { this.solEffort = 'high'; } })
-      Button('最高')
-        .backgroundColor((model === 'terra' ? this.terraEffort : this.solEffort) === 'xhigh' ? this.palette.primarySoft : this.palette.surfaceMuted)
-        .fontColor(this.palette.primary)
-        .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
+        .enabled(!this.isBusy())
+        .accessibilityText(displayModelName(model) + ' 服务 Base URL')
+        .onChange((value: string): void => this.setBaseUrl(model, value))
+      Text('API 密钥').fontColor(this.palette.textPrimary)
+      TextInput({ text: this.keyFor(model), placeholder: this.configuredPlaceholder(model) })
+        .type(InputType.Password)
+        .enableAutoFill(false)
+        .copyOption(CopyOptions.None)
+        .showPasswordIcon(false)
+        .maxLength(512)
         .height(TangbaoTokens.control.minimumTouchTarget)
-        .borderRadius(TangbaoTokens.radius.chip)
-        .accessibilityText((model === 'terra' ? 'Terra' : 'Sol') + ' 最高思考强度')
-        .onClick(() => { if (model === 'terra') { this.terraEffort = 'xhigh'; } else { this.solEffort = 'xhigh'; } })
+        .enabled(!this.isBusy())
+        .accessibilityText(displayModelName(model) + ' API 密钥')
+        .onChange((value: string): void => this.setKey(model, value))
+      this.validationStatus(model)
+      Row({ space: TangbaoTokens.space.sm }) {
+        Button(this.isTesting(model) ? '正在验证…' : '验证配置')
+          .layoutWeight(1)
+          .height(TangbaoTokens.control.minimumTouchTarget)
+          .enabled(!this.isBusy())
+          .backgroundColor(this.palette.surfaceMuted)
+          .fontColor(this.palette.primary)
+          .borderRadius(TangbaoTokens.radius.chip)
+          .accessibilityText(displayModelName(model) + ' 验证配置')
+          .onClick((): void => { void this.validateProfile(model); })
+        Button(this.isSaving(model) ? '正在保存…' : (this.configuredFor(model) ? '保存配置' : '保存并开始聊天'))
+          .layoutWeight(1)
+          .height(TangbaoTokens.control.minimumTouchTarget)
+          .enabled(!this.isBusy() && this.validationStatusFor(model) === 'connected')
+          .backgroundColor(this.palette.primary)
+          .fontColor(this.palette.surface)
+          .borderRadius(TangbaoTokens.radius.chip)
+          .accessibilityText(displayModelName(model) + ' 保存配置')
+          .onClick((): void => { void this.saveProfile(model); })
+      }
+      .width('100%')
     }
+    .width('100%')
+    .padding(TangbaoTokens.space.lg)
+    .backgroundColor(this.palette.surface)
+    .borderRadius(TangbaoTokens.radius.card)
   }
 
   build() {
     Scroll() {
       Column({ space: TangbaoTokens.space.lg }) {
         Column({ space: TangbaoTokens.space.sm }) {
-          Text('服务与隐私设置')
+          Text('模型配置')
             .fontSize(scaledTextSize(TangbaoTokens.type.display, this.systemFontScale))
             .fontWeight(FontWeight.Medium)
             .fontColor(this.palette.textPrimary)
-          Text('已保存的密钥不会显示；留空表示保留当前密钥。')
+          Text('三个默认模型已预填。先验证一张模型，验证成功后保存并开始聊天。')
             .fontSize(scaledTextSize(TangbaoTokens.type.body, this.systemFontScale))
             .fontColor(this.palette.textSecondary)
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
-
-        Column({ space: TangbaoTokens.space.sm }) {
-          Text('服务 Base URL').fontColor(this.palette.textPrimary)
-          TextInput({ text: this.baseUrl, placeholder: 'https://example.com/v1' })
-            .type(InputType.Normal)
-            .enableAutoFill(false)
-            .maxLength(512)
-            .height(TangbaoTokens.control.minimumTouchTarget)
-            .accessibilityText('服务 Base URL')
-            .onChange((value: string) => { this.baseUrl = value; this.markBothForTest(); })
-        }
-        .width('100%').padding(TangbaoTokens.space.lg).backgroundColor(this.palette.surface).borderRadius(TangbaoTokens.radius.card)
-
-        Column({ space: TangbaoTokens.space.sm }) {
-          Text('Terra').fontSize(scaledTextSize(TangbaoTokens.type.title, this.systemFontScale)).fontColor(this.palette.textPrimary)
-          TextInput({ text: this.terraDisplayName, placeholder: '显示名称' })
-            .maxLength(64).height(TangbaoTokens.control.minimumTouchTarget).accessibilityText('Terra 显示名称').onChange((value: string) => this.terraDisplayName = value)
-          TextInput({ text: this.terraModelId, placeholder: '模型 ID' })
-            .maxLength(128).height(TangbaoTokens.control.minimumTouchTarget).accessibilityText('Terra 模型 ID').onChange((value: string) => { this.terraModelId = value; this.markModelForTest('terra'); })
-          TextInput({ text: this.terraKey, placeholder: this.terraConfigured ? '已配置；留空保留' : '未配置；输入密钥' })
-            .type(InputType.Password).enableAutoFill(false).copyOption(CopyOptions.None).showPasswordIcon(false)
-            .maxLength(512).height(TangbaoTokens.control.minimumTouchTarget).accessibilityText('Terra 密钥')
-            .onChange((value: string) => { this.terraKey = value; this.markModelForTest('terra'); })
-          Text(this.terraConfigured ? '密钥：已配置' : '密钥：未配置')
-            .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale)).fontColor(this.palette.textSecondary)
-          this.effortPicker('terra')
-          Row() {
-            Text(this.statusLabel(this.terraStatus, this.terraMessage)).layoutWeight(1)
-              .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
-              .fontColor(this.terraStatus === 'failed' ? this.palette.accent : this.palette.textSecondary)
-            Button(this.terraStatus === 'testing' ? '测试中' : '测试 Terra')
-              .height(TangbaoTokens.control.minimumTouchTarget).enabled(this.terraStatus !== 'testing').accessibilityText('测试 Terra 连接')
-              .onClick(() => this.testModel('terra'))
+          if (this.hasAnyConfigured()) {
+            Button('进入聊天')
+              .width('100%')
+              .height(TangbaoTokens.control.minimumTouchTarget)
+              .backgroundColor(this.palette.primarySoft)
+              .fontColor(this.palette.primary)
+              .borderRadius(TangbaoTokens.radius.chip)
+              .accessibilityText('进入聊天')
+              .onClick((): void => { this.currentRoute = 'chat'; })
           }
-          Button('清除 Terra 密钥').height(TangbaoTokens.control.minimumTouchTarget).backgroundColor(this.palette.surfaceMuted).fontColor(this.palette.accent)
-            .accessibilityText('清除 Terra 密钥').onClick(() => this.confirmClearKey('terra'))
-        }
-        .width('100%').padding(TangbaoTokens.space.lg).backgroundColor(this.palette.surface).borderRadius(TangbaoTokens.radius.card)
+        }.width('100%').alignItems(HorizontalAlign.Start)
 
-        Column({ space: TangbaoTokens.space.sm }) {
-          Text('Sol').fontSize(scaledTextSize(TangbaoTokens.type.title, this.systemFontScale)).fontColor(this.palette.textPrimary)
-          TextInput({ text: this.solDisplayName, placeholder: '显示名称' })
-            .maxLength(64).height(TangbaoTokens.control.minimumTouchTarget).accessibilityText('Sol 显示名称').onChange((value: string) => this.solDisplayName = value)
-          TextInput({ text: this.solModelId, placeholder: '模型 ID' })
-            .maxLength(128).height(TangbaoTokens.control.minimumTouchTarget).accessibilityText('Sol 模型 ID').onChange((value: string) => { this.solModelId = value; this.markModelForTest('sol'); })
-          TextInput({ text: this.solKey, placeholder: this.solConfigured ? '已配置；留空保留' : '未配置；输入密钥' })
-            .type(InputType.Password).enableAutoFill(false).copyOption(CopyOptions.None).showPasswordIcon(false)
-            .maxLength(512).height(TangbaoTokens.control.minimumTouchTarget).accessibilityText('Sol 密钥')
-            .onChange((value: string) => { this.solKey = value; this.markModelForTest('sol'); })
-          Text(this.solConfigured ? '密钥：已配置' : '密钥：未配置')
-            .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale)).fontColor(this.palette.textSecondary)
-          this.effortPicker('sol')
-          Row() {
-            Text(this.statusLabel(this.solStatus, this.solMessage)).layoutWeight(1)
-              .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale))
-              .fontColor(this.solStatus === 'failed' ? this.palette.accent : this.palette.textSecondary)
-            Button(this.solStatus === 'testing' ? '测试中' : '测试 Sol')
-              .height(TangbaoTokens.control.minimumTouchTarget).enabled(this.solStatus !== 'testing').accessibilityText('测试 Sol 连接')
-              .onClick(() => this.testModel('sol'))
-          }
-          Button('清除 Sol 密钥').height(TangbaoTokens.control.minimumTouchTarget).backgroundColor(this.palette.surfaceMuted).fontColor(this.palette.accent)
-            .accessibilityText('清除 Sol 密钥').onClick(() => this.confirmClearKey('sol'))
-        }
-        .width('100%').padding(TangbaoTokens.space.lg).backgroundColor(this.palette.surface).borderRadius(TangbaoTokens.radius.card)
+        this.profileCard('sol')
+        this.profileCard('terra')
+        this.profileCard('grok')
 
         Row() {
           Column({ space: TangbaoTokens.space.xs }) {
@@ -408,35 +477,33 @@ export struct SettingsPage {
             Text('将糖纸光带切换为静态强调线。').fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale)).fontColor(this.palette.textSecondary)
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           Toggle({ type: ToggleType.Switch, isOn: this.reducedMotion }).selectedColor(this.palette.primary)
-            .accessibilityText('减少动态效果')
-            .onChange((isOn: boolean) => this.reducedMotion = isOn)
-        }
-        .width('100%').padding(TangbaoTokens.space.lg).backgroundColor(this.palette.surface).borderRadius(TangbaoTokens.radius.card)
+            .accessibilityText('减少动态效果').onChange((isOn: boolean): void => { this.reducedMotion = isOn; })
+        }.width('100%').padding(TangbaoTokens.space.lg).backgroundColor(this.palette.surface).borderRadius(TangbaoTokens.radius.card)
 
-        UsageSummaryCard({
-          summary: this.usageSummary,
-          loading: this.usageLoading,
-          unavailableMessage: this.usageMessage,
-          palette: this.palette,
-          systemFontScale: this.systemFontScale
-        })
+        UsageSummaryCard({ summary: this.usageSummary, loading: this.usageLoading, unavailableMessage: this.usageMessage, palette: this.palette, systemFontScale: this.systemFontScale })
+
+        Column({ space: TangbaoTokens.space.sm }) {
+          Text('账户').fontSize(scaledTextSize(TangbaoTokens.type.title, this.systemFontScale)).fontColor(this.palette.textPrimary)
+          Text('当前登录会话会在设备锁定和重启后保留。退出登录不会删除本地聊天数据。')
+            .fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale)).fontColor(this.palette.textSecondary)
+          Button(this.signingOut ? '正在退出登录…' : '退出登录')
+            .width('100%').height(TangbaoTokens.control.minimumTouchTarget).enabled(!this.signingOut)
+            .backgroundColor(this.palette.surfaceMuted).fontColor(this.palette.accent).borderRadius(TangbaoTokens.radius.chip)
+            .accessibilityText('退出当前账户').onClick((): void => { void this.confirmSignOut(); })
+        }.width('100%').padding(TangbaoTokens.space.lg).backgroundColor(this.palette.surface).borderRadius(TangbaoTokens.radius.card)
 
         if (this.formMessage.length > 0) {
           Text(this.formMessage).fontSize(scaledTextSize(TangbaoTokens.type.caption, this.systemFontScale)).fontColor(this.palette.accent)
         }
-        Button(this.saving ? '正在保存…' : '保存设置')
-          .width('100%').height(52).enabled(!this.saving).backgroundColor(this.palette.primary).fontColor('#FFFFFF')
-          .accessibilityText('保存设置').onClick(() => this.save())
-        Button('清空全部聊天数据')
-          .width('100%').height(TangbaoTokens.control.minimumTouchTarget).backgroundColor(this.palette.surfaceMuted).fontColor(this.palette.primary)
-          .accessibilityText('清空全部聊天数据').onClick(() => this.confirmClearChats())
-        Button('重置全部应用配置')
-          .width('100%').height(TangbaoTokens.control.minimumTouchTarget).backgroundColor(this.palette.surfaceMuted).fontColor(this.palette.accent)
-          .accessibilityText('重置全部应用配置').onClick(() => this.confirmResetAll())
+        Button('清空全部聊天数据').width('100%').height(TangbaoTokens.control.minimumTouchTarget)
+          .backgroundColor(this.palette.surfaceMuted).fontColor(this.palette.primary).accessibilityText('清空全部聊天数据')
+          .onClick((): void => { void this.confirmClearChats(); })
+        Button('重置全部应用配置').width('100%').height(TangbaoTokens.control.minimumTouchTarget)
+          .backgroundColor(this.palette.surfaceMuted).fontColor(this.palette.accent).accessibilityText('重置全部应用配置')
+          .onClick((): void => { void this.confirmResetAll(); })
       }
       .width('100%').alignItems(HorizontalAlign.Start)
       .padding({ left: TangbaoTokens.space.xl, right: TangbaoTokens.space.xl, bottom: TangbaoTokens.space.xxl })
-    }
-    .width('100%').height('100%')
+    }.width('100%').height('100%')
   }
 }

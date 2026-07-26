@@ -65,6 +65,10 @@ export function reduceRequestState(state: RequestState, action: RequestAction): 
       return action.requestId !== undefined ? cancel(state, action.requestId) : state;
     case 'interrupted':
       return action.requestId !== undefined ? interrupt(state, action.requestId, action.error) : state;
+    case 'deliveryChanged':
+      return action.requestId !== undefined && action.deliveryState !== undefined && isActiveRequest(state, action.requestId)
+        ? withDeliveryState(state, action.deliveryState)
+        : state;
     case 'reset':
       return initialRequestState();
     default:
@@ -92,6 +96,20 @@ function withPhase(state: RequestState, phase: RequestPhase): RequestState {
     sources: state.sources,
     searchUnavailable: state.searchUnavailable,
     usage: state.usage
+    ,deliveryState: state.deliveryState
+  };
+}
+
+function withDeliveryState(state: RequestState, deliveryState: 'connected' | 'recovering' | 'offline'): RequestState {
+  return {
+    phase: state.phase,
+    requestId: state.requestId,
+    retryOf: state.retryOf,
+    text: state.text,
+    sources: state.sources,
+    searchUnavailable: state.searchUnavailable,
+    usage: state.usage,
+    deliveryState: deliveryState
   };
 }
 

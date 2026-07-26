@@ -1,0 +1,91 @@
+# Relay Delivery, Authentication, and Recovery
+
+> Executable contract for the durable server relay and its HarmonyOS client boundary.
+
+## 1. Scope / Trigger
+
+- **Trigger:** changing relay authentication, profile save, upload/job/replay/ack transport, local relay metadata, lifecycle recovery, or deployment ingress wiring.
+- **Scope:** `relay/`, `domain/relay/`, `domain/ports/ChatPorts.ets`, `infrastructure/network/Relay*.ets`, `application/chat/ChatOrchestrator.ets`, `ApplicationContainer`, `EntryAbility`, and the relay/persistence/orchestrator contract suites.
+- The relay owns upstream execution and ephemeral delivery data. The mobile client owns only local chat history, opaque refresh credentials, opaque job/upload ids, a replay cursor, and safe reasoning summaries. It must never use the legacy direct Responses transport as fallback.
+
+## 2. Signatures
+
+```ts
+interface RelayChatPort {
+  uploadImage(image: RequestImageData): Promise<RelayUpload>;
+  createJob(input: RelayJobCreateInput): Promise<RelayJobDescriptor>;
+  replay(jobId: string, afterSequence: number, observer: RelayEventObserver): Promise<RelaySubscription>;
+  acknowledge(jobId: string, lastSequence: number): Promise<void>;
+  cancel(jobId: string): Promise<RelayJobDescriptor>;
+}
+
+interface RelayClientConfigurationPort {
+  relayBaseUrl(): string | undefined;
+  isConfigured(): boolean;
+}
+```
+
+`RelayClientConfiguration` receives a deployment-injected HTTPS ingress. `ApplicationContainer` accepts it at the composition root and `EntryAbility` receives the generated build projection. `scripts/build.ps1 -RelayIngress 'https://...'` generates the ignored projection for that one build, then restores it to `undefined` in `finally`. There is no `relay.invalid` default, Settings field, Preferences key, or environment-variable fallback in the client.
+
+## 3. Contracts
+
+- Registration/login persist only an opaque refresh credential through `RefreshCredentialVaultPort`. `RelayNetworkAdapter.authorization()` refreshes an access credential for each authorized request or subscription and does not retain it as adapter state.
+- An unavailable injected ingress produces `relay_unconfigured`; a saved refresh credential plus temporary refresh/network failure produces signed-in/offline bootstrap state. Only an explicit authentication rejection clears the refresh credential.
+- Profile responses expose only `kind`, Base URL, model id/display/effort, revision, and `keyConfigured`. A profile replacement key is request-only and omitted when empty. Settings submits only a previously configured profile or one with a new non-empty key, so either model can be configured independently.
+- Before `createJob`, persist a local user/assistant pair and a stable `clientTurnId`; persist upload ids before sending the create. A retry/cold start reuses both. The relay enforces per-user idempotency for the client turn.
+- `RelayEventDecoder` accepts only normalized phase, safe reasoning summary, text, tool/source, usage, and terminal events. Preserve allowed delta whitespace; never retain raw upstream frames or hidden reasoning. Terminal errors map only to safe `AppError` kinds/codes and honor an explicit relay `retryable` flag.
+- `applyRelayEvent()` transactionally advances only the expected sequence with local content/summary/terminal state. Duplicate is a no-op; gap causes replay. ACK only after the terminal transaction commits; a failed ACK remains recoverable until relay acknowledgement/expiry.
+- Background closes only the local subscription. Foreground and `netAvailable` resume the active binding first, then run serialized cold recovery for inactive bound jobs, unbound submits, and unacknowledged terminal jobs. `ohos.permission.GET_NETWORK_INFO` is required for the narrow network observer; foreground recovery remains the safe fallback when observation cannot register.
+
+## 4. Validation & Error Matrix
+
+| Condition | Boundary result | Required behavior |
+| --- | --- | --- |
+| Missing/invalid ingress | `networkUnavailable/relay_unconfigured` | Do not contact a placeholder or user-supplied endpoint. |
+| Saved refresh + temporary outage | `{ signedIn: true, offline: true }` | Keep bootstrap ready and retry on lifecycle recovery. |
+| Refresh 401/403/session revocation | signed out | Clear only local usable refresh credential; keep local chats. |
+| HTTP 429, timeout, 5xx | safe rate/timeout/network error | Preserve typed retryability; never expose response body. |
+| Duplicate relay sequence | duplicate outcome | Do not append text/summary or re-finalize. |
+| Sequence gap | gap outcome | Close/replay after durable cursor; do not guess missing text. |
+| Background/network loss | offline delivery state | Do not cancel/interrupt server job; resume same binding. |
+| Terminal before successful ACK | unacknowledged terminal binding | Retry ACK on cold/foreground/network recovery. |
+
+## 5. Good / Base / Bad Cases
+
+- **Good:** a configured build injects `https://relay.example.test`; each job request obtains a fresh access credential, and only the rotated opaque refresh value reaches secure storage.
+- **Good:** an image create response is lost after upload. Recovery reads the stored upload id and original client turn id, performs one idempotent create, then replays from sequence zero.
+- **Base:** a signed-in device is offline at startup. It enters ready/offline rather than onboarding and later resumes recovery.
+- **Bad:** use `AppPreferences`, Settings, or a local model Base URL as relay ingress. This permits user-controlled server routing and breaks the deployment boundary.
+- **Bad:** ACK on receipt of a terminal event before committing the local terminal row, or cancel because the app backgrounded. Either loses a completed answer.
+
+## 6. Tests Required
+
+- `InfrastructureContractCases.ets`: no ingress fallback, strict HTTPS/port normalization, configured injection, per-operation access refresh, unconfigured no-contact behavior, and safe terminal error/retryability mapping.
+- `ConfigurationContractCases.ets`: Sol-only and Terra-only profile save submits only the intended profile.
+- `PersistenceContractCases.ets`: v0-v5 additive migration, relay metadata without credentials, transactional event cursor, upload ids, and acknowledgement marker.
+- `ChatOrchestratorContractCases.ets`: unbound idempotent recovery, duplicate/gap behavior, background/foreground and active `netAvailable` replay, terminal ACK retry, and upload reuse after create-response loss.
+- `relay`: `npm run lint`, `npm run typecheck`, `npm test`, and `npm run test:integration`; report Docker-dependent PostgreSQL cases as skipped when the daemon is unavailable.
+- Run `./scripts/build.ps1 -Task domainTests` and `./scripts/build.ps1 -Task all`. For device release, verify `netAvailable` and foreground fallback on the target API level.
+
+## 7. Wrong vs Correct
+
+### Wrong
+
+```ts
+// A volatile access value is kept for the adapter lifetime, and a background
+// transition changes a durable server job into a local interruption.
+this.access = refreshed.accessToken;
+await this.finishRun(run, 'interrupted', backgroundError, false);
+```
+
+### Correct
+
+```ts
+// Refresh for the one request, retain only the opaque refresh credential, and
+// resume the active binding before the serialized inactive-job recovery scan.
+const authorization = await this.authorization();
+return this.gateway.request(method, this.url(path), authorization, body);
+
+await this.resumeActiveRelayRun();
+await this.recoverRelayJobs();
+```

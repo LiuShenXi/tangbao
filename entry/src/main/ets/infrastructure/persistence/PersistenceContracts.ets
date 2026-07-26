@@ -57,7 +57,7 @@ function messageForPersistenceFailure(
 }
 
 export const TANGBAO_DATABASE_NAME: string = 'tangbao-chat.db';
-export const TANGBAO_SCHEMA_VERSION: number = 3;
+export const TANGBAO_SCHEMA_VERSION: number = 5;
 export const ATTACHMENTS_DIRECTORY: string = 'attachments';
 export const DRAFT_CHECKPOINT_DELAY_MS: number = 750;
 
@@ -65,7 +65,7 @@ export const SCHEMA_V1_SQL: Array<string> = [
   `CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY NOT NULL,
     title TEXT NOT NULL,
-    model_kind TEXT NOT NULL CHECK (model_kind IN ('terra', 'sol')),
+    model_kind TEXT NOT NULL CHECK (model_kind IN ('terra', 'sol', 'grok')),
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
@@ -75,7 +75,7 @@ export const SCHEMA_V1_SQL: Array<string> = [
     role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
     text TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending', 'streaming', 'completed', 'failed', 'cancelled', 'interrupted')),
-    model_kind TEXT NULL CHECK (model_kind IN ('terra', 'sol')),
+    model_kind TEXT NULL CHECK (model_kind IN ('terra', 'sol', 'grok')),
     model_id TEXT NULL,
     reasoning_effort TEXT NULL CHECK (reasoning_effort IN ('medium', 'high', 'xhigh')),
     input_tokens INTEGER NULL,
@@ -141,6 +141,37 @@ export const SCHEMA_V3_SQL: Array<string> = [
 ];
 
 /**
+ * Relay delivery metadata is additive. It binds only turns created by the
+ * relay release; legacy rows are neither altered into relay jobs nor uploaded.
+ */
+export const SCHEMA_V4_SQL: Array<string> = [
+  'ALTER TABLE messages ADD COLUMN reasoning_summary TEXT NULL',
+  `CREATE TABLE IF NOT EXISTS relay_jobs (
+    assistant_message_id TEXT PRIMARY KEY NOT NULL,
+    client_turn_id TEXT NOT NULL UNIQUE,
+    relay_job_id TEXT NULL UNIQUE,
+    profile_revision INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('submitting', 'queued', 'running', 'completed', 'failed', 'cancelled')),
+    last_applied_seq INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  'CREATE INDEX IF NOT EXISTS idx_relay_jobs_recovery ON relay_jobs(state, relay_job_id, updated_at)'
+];
+
+/**
+ * Relay v5 persists the request association, upload identities, and local
+ * acknowledgement marker. These records contain opaque identifiers only; no
+ * key, token, prompt, provider frame, or image bytes enter RDB.
+ */
+export const SCHEMA_V5_SQL: Array<string> = [
+  'ALTER TABLE relay_jobs ADD COLUMN user_message_id TEXT NULL',
+  "ALTER TABLE relay_jobs ADD COLUMN upload_ids TEXT NOT NULL DEFAULT ''",
+  'ALTER TABLE relay_jobs ADD COLUMN acknowledged_at INTEGER NULL',
+  'CREATE INDEX IF NOT EXISTS idx_relay_jobs_ack_pending ON relay_jobs(acknowledged_at, state, updated_at)'
+];
+
+/**
  * Validates a path before it is persisted or resolved. Database paths are
  * always relative to context.filesDir and confined to attachments/.
  */
@@ -187,6 +218,7 @@ export function toMessageRow(message: ChatMessage): PersistenceRow {
   row.set('model_kind', message.modelKind === undefined ? null : message.modelKind);
   row.set('model_id', message.modelId === undefined ? null : message.modelId);
   row.set('reasoning_effort', message.reasoningEffort === undefined ? null : message.reasoningEffort);
+  row.set('reasoning_summary', message.reasoningSummary === undefined ? null : message.reasoningSummary);
   row.set('input_tokens', nullableUsage(message.inputTokens));
   row.set('output_tokens', nullableUsage(message.outputTokens));
   row.set('total_tokens', nullableUsage(message.totalTokens));
@@ -253,6 +285,7 @@ export function mapMessageRow(row: PersistenceRow): ChatMessage {
     modelKind: modelKind(row, 'model_kind', true),
     modelId: optionalString(row, 'model_id'),
     reasoningEffort: reasoningEffort(row, 'reasoning_effort'),
+    reasoningSummary: optionalSummary(row, 'reasoning_summary'),
     inputTokens: optionalNumber(row, 'input_tokens'),
     outputTokens: optionalNumber(row, 'output_tokens'),
     totalTokens: optionalNumber(row, 'total_tokens'),
@@ -352,7 +385,7 @@ function modelKind(row: PersistenceRow, name: string, nullable: boolean): ModelK
     }
     throw new PersistenceFailure('invalid_row');
   }
-  if (value === 'terra' || value === 'sol') {
+  if (value === 'terra' || value === 'sol' || value === 'grok') {
     return value;
   }
   throw new PersistenceFailure('invalid_row');
@@ -399,6 +432,17 @@ function attachmentOrigin(row: PersistenceRow, name: string): AttachmentOrigin {
 function optionalAttachmentPath(row: PersistenceRow, name: string): string | undefined {
   const value = optionalString(row, name);
   return value === undefined ? undefined : validateAttachmentRelativePath(value);
+}
+
+function optionalSummary(row: PersistenceRow, name: string): string | undefined {
+  const value = optionalString(row, name);
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value.length > 4096) {
+    throw new PersistenceFailure('invalid_row');
+  }
+  return value;
 }
 
 function toolActivityKind(row: PersistenceRow, name: string): ToolActivityKind {
