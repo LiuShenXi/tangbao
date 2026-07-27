@@ -11,6 +11,7 @@ import type { SafeLogger } from './logging.js';
 import type { ProfileService } from './profiles.js';
 import type { SessionService } from './auth.js';
 import type { EncryptedUploadStore } from './uploads.js';
+import type { RelayEvent } from './contracts.js';
 
 export type RelayDependencies = {
   config: RelayConfig;
@@ -114,7 +115,7 @@ export async function buildApi(dependencies: RelayDependencies): Promise<Fastify
     const identity = await authenticated(dependencies.sessions, request);
     const input = parseBody(createJobInputSchema, request.body);
     if (input === undefined) throw new RelayHttpError(400, 'bad_request');
-    const job = await dependencies.jobs.create(identity.userId, { ...input, uploadIds: input.uploadIds ?? [] });
+    const job = await dependencies.jobs.create(identity.userId, identity.sessionId, { ...input, uploadIds: input.uploadIds ?? [] });
     reply.status(201).send(job);
   });
 
@@ -128,6 +129,19 @@ export async function buildApi(dependencies: RelayDependencies): Promise<Fastify
     const jobId = parseId(request.params);
     let cursor = parseAfterSequence(request.query, request.headers['last-event-id']);
     await dependencies.jobs.snapshot(identity.userId, jobId);
+    if (parseOnce(request.query)) {
+      const events = await dependencies.jobs.events(identity.userId, jobId, cursor);
+      reply
+        .header('cache-control', 'no-store')
+        .header('x-accel-buffering', 'no')
+        // The bounded mobile replay response is complete rather than a live
+        // event stream. `text/plain` keeps API-24 NetworkKit on its reliable
+        // string-result path; the client still applies the exact same SSE
+        // framing decoder before any event reaches application state.
+        .type('text/plain; charset=utf-8')
+        .send(events.map((event) => sseEvent(event)).join(''));
+      return;
+    }
     reply.hijack();
     const raw = reply.raw;
     raw.writeHead(200, {
@@ -142,7 +156,7 @@ export async function buildApi(dependencies: RelayDependencies): Promise<Fastify
     while (!closed) {
       const events = await dependencies.jobs.events(identity.userId, jobId, cursor);
       for (const event of events) {
-        raw.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        raw.write(sseEvent(event));
         cursor = event.seq;
       }
       const job = await dependencies.jobs.snapshot(identity.userId, jobId);
@@ -199,6 +213,18 @@ function parseAfterSequence(query: unknown, lastEventId: string | string[] | und
   const value = Number(candidate);
   if (!Number.isSafeInteger(value) || value > 2_147_483_647) throw new RelayHttpError(400, 'bad_request');
   return value;
+}
+
+/** `once=1` is a bounded replay page for clients whose GET SSE callbacks are unreliable. */
+function parseOnce(query: unknown): boolean {
+  const candidate = isRecord(query) ? query.once : undefined;
+  if (candidate === undefined) return false;
+  if (candidate === '1') return true;
+  throw new RelayHttpError(400, 'bad_request');
+}
+
+function sseEvent(event: RelayEvent): string {
+  return `id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
 }
 
 function deviceId(request: FastifyRequest): string | undefined {

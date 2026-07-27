@@ -1,5 +1,12 @@
+import { createServer } from 'node:http';
 import { describe, expect, it } from 'vitest';
-import { EgressPolicy, isPublicAddress, type DnsResolver } from '../../src/egress.js';
+import { EgressPolicy, isPublicAddress, type DnsResolver, type EgressResponse, type VettedOrigin, UpstreamEgress } from '../../src/egress.js';
+
+class TestableEgress extends UpstreamEgress {
+  public directRequest(target: VettedOrigin, url: URL): Promise<EgressResponse> {
+    return this.request(target, url, 'test-key');
+  }
+}
 
 class StubResolver implements DnsResolver {
   public constructor(private readonly entries: Record<string, Array<{ address: string; family: 4 | 6 }>>) {}
@@ -28,6 +35,37 @@ describe('egress policy', () => {
     await expect(policy.vetBaseUrl('https://provider.example/v1/')).resolves.toEqual({
       baseUrl: 'https://provider.example/v1', hostname: 'provider.example', address: { address: '93.184.216.34', family: 4 }
     });
+  });
+
+  it('connects through the vetted address when Undici requests all DNS records', async () => {
+    const server = createServer((_request, response) => response.writeHead(204).end());
+    await new Promise<void>((resolve, reject) => {
+      const rejectStart = (error: Error) => reject(error);
+      server.once('error', rejectStart);
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', rejectStart);
+        resolve();
+      });
+    });
+    try {
+      const listening = server.address();
+      if (listening === null || typeof listening === 'string') throw new Error('test_server_not_listening');
+      const target: VettedOrigin = {
+        baseUrl: `http://provider.example:${listening.port}`,
+        hostname: 'provider.example',
+        address: { address: '127.0.0.1', family: 4 }
+      };
+      const egress = new TestableEgress(new EgressPolicy(new Set()));
+      const upstream = await egress.directRequest(target, new URL('models', `${target.baseUrl}/`));
+      try {
+        expect(upstream.response.status).toBe(204);
+      } finally {
+        await upstream.response.body?.cancel();
+        await upstream.close();
+      }
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => error === undefined ? resolve() : reject(error)));
+    }
   });
 
   it('identifies private and documentation networks before connection', () => {

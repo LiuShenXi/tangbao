@@ -113,15 +113,17 @@ export function verifySafeReasoningSummaryAndRelayDeliveryPresentation(): void {
 export function verifyAccountAuthPresentationUsesFixedSafeCopy(): void {
   const registrationDraft = accountAuthMessage('register', 'invalid_draft');
   const loginDraft = accountAuthMessage('login', 'invalid_draft');
+  const invalidCredentials = accountAuthMessage('login', 'invalid_credentials');
   const unavailable = accountAuthMessage('login', 'service_unavailable');
   const failed = accountAuthMessage('register', 'save_failed');
   assertCondition(
     registrationDraft.indexOf('至少 12 位密码') >= 0 && loginDraft.indexOf('有效邮箱和密码') >= 0 &&
+      invalidCredentials.indexOf('邮箱或密码不正确') >= 0 && invalidCredentials.indexOf('先注册') >= 0 &&
       unavailable.indexOf('账户服务正在准备') >= 0 && failed.indexOf('注册暂未完成') >= 0,
     'Registration and login must map only the typed account failure category to fixed actionable Chinese copy.'
   );
   assertCondition(
-    registrationDraft.indexOf('token') < 0 && unavailable.indexOf('key') < 0 && failed.indexOf('raw') < 0,
+    registrationDraft.indexOf('token') < 0 && invalidCredentials.indexOf('token') < 0 && unavailable.indexOf('key') < 0 && failed.indexOf('raw') < 0,
     'Account presentation must not disclose token, key, or foreign error text.'
   );
 }

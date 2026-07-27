@@ -11,6 +11,8 @@ import {
   SCHEMA_V3_SQL,
   SCHEMA_V4_SQL,
   SCHEMA_V5_SQL,
+  SCHEMA_V6_SQL,
+  TANGBAO_SCHEMA_VERSION,
   SqlValue,
   toAttachmentRow,
   validateAttachmentRelativePath
@@ -218,8 +220,8 @@ export async function verifySchemaMigrationIsVersionedAndIdempotent(): Promise<v
   await migrateTangbaoSchema(database);
   assertCondition(database.transactionEvents[0] === 'begin' && database.transactionEvents[1] === 'commit', 'v0 migration must be transactional.');
   assertCondition(
-    database.executed.length === SCHEMA_V1_SQL.length + SCHEMA_V2_SQL.length + SCHEMA_V3_SQL.length + SCHEMA_V4_SQL.length + SCHEMA_V5_SQL.length + 1,
-    'v0 migration must create v1 objects, then apply the additive v2-v5 migrations.'
+    database.executed.length === SCHEMA_V1_SQL.length + SCHEMA_V2_SQL.length + SCHEMA_V3_SQL.length + SCHEMA_V4_SQL.length + SCHEMA_V5_SQL.length + SCHEMA_V6_SQL.length + 1,
+    'v0 migration must create v1 objects, then apply v2-v6 migrations.'
   );
   assertCondition(database.executed.some((sql: string): boolean => sql.indexOf('attachment_cleanup') >= 0), 'Schema must include durable attachment cleanup.');
   assertCondition(!database.executed.some((sql: string): boolean => sql.toLowerCase().indexOf('api_key') >= 0), 'Schema must never declare a credential column.');
@@ -228,24 +230,34 @@ export async function verifySchemaMigrationIsVersionedAndIdempotent(): Promise<v
   versionOne.schemaVersion = 1;
   await migrateTangbaoSchema(versionOne);
   assertCondition(
-    versionOne.executed.length === SCHEMA_V2_SQL.length + SCHEMA_V3_SQL.length + SCHEMA_V4_SQL.length + SCHEMA_V5_SQL.length + 1 && versionOne.transactionEvents[0] === 'begin' && versionOne.transactionEvents[1] === 'commit',
-    'v1 open must add v2-v5 columns without recreating data.'
+    versionOne.executed.length === SCHEMA_V2_SQL.length + SCHEMA_V3_SQL.length + SCHEMA_V4_SQL.length + SCHEMA_V5_SQL.length + SCHEMA_V6_SQL.length + 1 && versionOne.transactionEvents[0] === 'begin' && versionOne.transactionEvents[1] === 'commit',
+    'v1 open must apply the later schema migrations transactionally.'
   );
 
   const versionTwo = new FakePersistenceGateway();
   versionTwo.schemaVersion = 2;
   await migrateTangbaoSchema(versionTwo);
   assertCondition(
-    versionTwo.executed.length === SCHEMA_V3_SQL.length + SCHEMA_V4_SQL.length + SCHEMA_V5_SQL.length + 1 && versionTwo.transactionEvents[0] === 'begin' && versionTwo.transactionEvents[1] === 'commit',
-    'v2 open must add attachment and relay metadata without rebuilding rows.'
+    versionTwo.executed.length === SCHEMA_V3_SQL.length + SCHEMA_V4_SQL.length + SCHEMA_V5_SQL.length + SCHEMA_V6_SQL.length + 1 && versionTwo.transactionEvents[0] === 'begin' && versionTwo.transactionEvents[1] === 'commit',
+    'v2 open must add attachment/relay metadata and widen the model-kind constraint.'
   );
 
   const versionFour = new FakePersistenceGateway();
   versionFour.schemaVersion = 4;
   await migrateTangbaoSchema(versionFour);
   assertCondition(
-    versionFour.executed.length === (SCHEMA_V4_SQL.length - 1) + SCHEMA_V5_SQL.length + 1,
-    'v4 open must add durable relay request and acknowledgement metadata.'
+    versionFour.executed.length === (SCHEMA_V4_SQL.length - 1) + SCHEMA_V5_SQL.length + SCHEMA_V6_SQL.length + 1,
+    'v4 open must add durable relay metadata and widen the model-kind constraint.'
+  );
+
+  const versionFive = new FakePersistenceGateway();
+  versionFive.schemaVersion = 5;
+  await migrateTangbaoSchema(versionFive);
+  assertCondition(
+    versionFive.executed.length === (SCHEMA_V4_SQL.length - 1) + (SCHEMA_V5_SQL.length - 3) + SCHEMA_V6_SQL.length + 1 &&
+      versionFive.executed.indexOf(SCHEMA_V6_SQL[4]) < versionFive.executed.indexOf(SCHEMA_V6_SQL[6]) &&
+      versionFive.executed.indexOf(SCHEMA_V6_SQL[5]) < versionFive.executed.indexOf(SCHEMA_V6_SQL[7]),
+    'v5 must copy session/message rows before removing the legacy constraint tables.'
   );
 }
 
@@ -275,7 +287,7 @@ export async function verifySchemaRepairsVersionZeroPartialColumnMigration(): Pr
     'A user_version zero database with pre-existing v2/v3 columns must add only the missing columns.'
   );
   assertCondition(
-    database.transactionEvents.indexOf('commit') >= 0 && database.executed.indexOf('PRAGMA user_version = 5') >= 0,
+    database.transactionEvents.indexOf('commit') >= 0 && database.executed.indexOf('PRAGMA user_version = ' + TANGBAO_SCHEMA_VERSION.toString()) >= 0,
     'A repaired partial migration must commit and advance its schema version only after all missing columns exist.'
   );
 }

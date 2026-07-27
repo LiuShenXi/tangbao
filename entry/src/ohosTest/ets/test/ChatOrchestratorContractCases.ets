@@ -29,7 +29,7 @@ import {
   RequestCancellation,
   RelayChatPort
 } from '../../../main/ets/domain/ports/ChatPorts';
-import { RelayEvent, RelayEventApplyResult, RelayEventObserver, RelayJobBinding, RelayJobCreateInput, RelayJobDescriptor, RelaySubmissionCandidate, RelaySubscription, RelayUpload } from '../../../main/ets/domain/relay/RelayContracts';
+import { RelayEvent, RelayEventApplyResult, RelayEventObserver, RelayJobBinding, RelayJobCreateInput, RelayJobDescriptor, RelayOperationFailure, RelaySubmissionCandidate, RelaySubscription, RelayUpload } from '../../../main/ets/domain/relay/RelayContracts';
 import { AssistantDraftWriter, DraftCheckpointController, DraftCheckpointScheduler, ScheduledDraftTask } from '../../../main/ets/infrastructure/persistence/DraftCheckpointController';
 import { ComposerAttachmentDraftPort, FinalizedAttachmentDraft } from '../../../main/ets/application/media/AttachmentDraftService';
 import { MediaAcquisitionResult } from '../../../main/ets/application/media/MediaAcquisitionService';
@@ -109,6 +109,7 @@ class FakeNetwork implements RelayChatPort {
   readonly cancellation: TestCancellation = new TestCancellation();
   private nextSequence = 1;
   failCreate = false;
+  createFailure: RelayOperationFailure | undefined = undefined;
   failAcknowledgement = false;
   readonly acknowledgements: Array<string> = [];
 
@@ -118,10 +119,13 @@ class FakeNetwork implements RelayChatPort {
   }
   async createJob(input: RelayJobCreateInput): Promise<RelayJobDescriptor> {
     this.jobs.push(input);
+    if (this.createFailure !== undefined) {
+      throw this.createFailure;
+    }
     if (this.failCreate) {
       throw new Error('fixture-only relay create failure');
     }
-    const current: ChatMessage = { id: input.clientTurnId + '-user', sessionId: input.sessionId, role: 'user', text: input.input, status: 'completed', createdAt: 1, updatedAt: 1 };
+    const current: ChatMessage = { id: input.clientTurnId + '-user', sessionId: 'fixture-session', role: 'user', text: input.input, status: 'completed', createdAt: 1, updatedAt: 1 };
     this.requests.push({
       baseUrl: 'https://relay.invalid', selection: { profile: copyProfile(TERRA_MODEL_PROFILE), effort: 'medium' }, history: [],
       currentMessage: current, currentImages: [], assistantMessageId: input.clientTurnId + '-assistant', webSearchEnabled: true
@@ -322,6 +326,7 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
   restartAllowed = true;
   failCreate = false;
   failFinalize = false;
+  failRelayApplyOnce = false;
   recoverCount = 0;
   finalizationStarted = false;
   private finalizationGate: Promise<void> = Promise.resolve();
@@ -607,6 +612,10 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
   }
 
   async applyRelayEvent(binding: RelayJobBinding, event: RelayEvent, updatedAt: number): Promise<RelayEventApplyResult> {
+    if (this.failRelayApplyOnce) {
+      this.failRelayApplyOnce = false;
+      throw new Error('fixture relay event persistence failure');
+    }
     const candidate = this.relayCandidates.get(binding.assistantMessageId);
     const current = candidate === undefined ? binding : candidate.binding;
     if (event.seq <= current.lastAppliedSequence) {
@@ -824,6 +833,22 @@ export async function verifyF3MapsFailureToSafeManualRetryState(): Promise<void>
   assertCondition(
     !await value.orchestrator.restartAssistant(snapshot.messages[1].id),
     'Authentication and other non-retryable failures must not repeat the same request.'
+  );
+}
+
+export async function verifyRelayCreateValidationFailureFinishesInsteadOfWaiting(): Promise<void> {
+  const value = fixture();
+  value.network.createFailure = new RelayOperationFailure(
+    appError('invalidRequest', 'The relay rejected this request.', false, 'relay_request')
+  );
+  assertCondition(await value.orchestrator.send({ text: 'reject invalid relay create' }), 'The local relay turn must commit before a relay validation response.');
+  await settle();
+  const snapshot = value.orchestrator.getSnapshot();
+  assertCondition(
+    value.network.jobs.length === 1 && snapshot.request.phase === 'failed' &&
+      snapshot.request.error?.kind === 'invalidRequest' && snapshot.request.error?.retryable === false &&
+      snapshot.messages[1]?.status === 'failed',
+    'A non-retryable relay create failure must finalize the placeholder instead of leaving it in preparing/offline state.'
   );
 }
 
@@ -1333,6 +1358,29 @@ export async function verifyRelayCursorRejectsDuplicatesAndRepairsGaps(): Promis
   assertCondition(value.orchestrator.getSnapshot().messages[1].text === 'AB', 'The missing next sequence must resume the single durable answer.');
 }
 
+export async function verifyRelayEventPersistenceFailureRetainsTheDurableReplayCursor(): Promise<void> {
+  const value = fixture();
+  assertCondition(await value.orchestrator.send({ text: 'persistence recovery question' }), 'A relay turn must start before its local event write can fail.');
+  await settle();
+  value.repository.failRelayApplyOnce = true;
+  value.network.emitRelay({ seq: 1, type: 'text_delta', textDelta: 'replayed' });
+  await settle();
+  const assistantId = value.orchestrator.getSnapshot().messages[1].id;
+  const afterFailure = (await value.repository.listRelayJobBindings())[0];
+  assertCondition(
+    value.orchestrator.getSnapshot().messages[1].status === 'streaming' && afterFailure.lastAppliedSequence === 0,
+    'A failed local relay-event write must keep the assistant streaming and preserve its unapplied replay cursor.'
+  );
+  await value.orchestrator.onForeground();
+  await settle();
+  value.network.emitRelay({ seq: 1, type: 'text_delta', textDelta: 'replayed' });
+  await settle();
+  assertCondition(
+    value.orchestrator.getSnapshot().messages[1].id === assistantId && value.orchestrator.getSnapshot().messages[1].text === 'replayed',
+    'Foreground recovery must replay the failed event once against the original assistant row.'
+  );
+}
+
 export async function verifyBackgroundPreservesRelayJobAndForegroundReplaysIt(): Promise<void> {
   const value = fixture();
   assertCondition(await value.orchestrator.send({ text: 'background question' }), 'A relay job must exist before background recovery is tested.');
@@ -1405,8 +1453,10 @@ export const CHAT_ORCHESTRATOR_CONTRACT_CASES: Array<ChatOrchestratorContractCas
   { name: 'submits idempotent relay turns and applies safe replay summaries transactionally', verify: verifyRelaySubmissionReplaysSafeSummaryAndTerminal },
   { name: 'recovers unbound relay submissions with their original idempotency key', verify: verifyColdRecoveryResubmitsUnboundRelayTurnWithOriginalIdempotencyKey },
   { name: 'rejects duplicate relay sequences and repairs a replay gap', verify: verifyRelayCursorRejectsDuplicatesAndRepairsGaps },
+  { name: 'retains the replay cursor after a local relay-event persistence failure', verify: verifyRelayEventPersistenceFailureRetainsTheDurableReplayCursor },
   { name: 'keeps relay jobs active across background and replays on foreground', verify: verifyBackgroundPreservesRelayJobAndForegroundReplaysIt },
   { name: 'replays the active relay job when network becomes available', verify: verifyNetworkAvailabilityReplaysTheActiveRelayJob },
   { name: 'retries terminal acknowledgement after cold-start recovery', verify: verifyTerminalAcknowledgementRetriesAfterColdStart },
-  { name: 'reuses persisted relay upload ids after create response loss', verify: verifyColdRecoveryReusesPersistedUploadIds }
+  { name: 'reuses persisted relay upload ids after create response loss', verify: verifyColdRecoveryReusesPersistedUploadIds },
+  { name: 'finalizes a rejected relay create instead of waiting forever', verify: verifyRelayCreateValidationFailureFinishesInsteadOfWaiting }
 ];

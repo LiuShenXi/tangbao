@@ -276,50 +276,6 @@ export struct ChatPage {
     .height(20)
   }
 
-  @Builder
-  private selectedEffortCheck(color: string): void {
-    Stack({ alignContent: Alignment.Center }) {
-      Row()
-        .width(6)
-        .height(2)
-        .backgroundColor(color)
-        .borderRadius(TangbaoTokens.radius.pill)
-        .rotate({ angle: 42 })
-        .translate({ x: -3, y: 2 })
-      Row()
-        .width(11)
-        .height(2)
-        .backgroundColor(color)
-        .borderRadius(TangbaoTokens.radius.pill)
-        .rotate({ angle: -43 })
-        .translate({ x: 2, y: -1 })
-    }
-    .width(16)
-    .height(16)
-  }
-
-  @Builder
-  private effortSelectionMark(effort: ReasoningEffort): void {
-    if (this.selectedEffort === effort) {
-      this.selectedEffortCheck(this.palette.primary)
-    } else {
-      Blank()
-        .width(16)
-        .height(16)
-    }
-  }
-
-  @Builder
-  private modelSelectionMark(modelKind: ModelKind): void {
-    if (this.selectedModel === modelKind) {
-      this.selectedEffortCheck(this.palette.primary)
-    } else {
-      Blank()
-        .width(16)
-        .height(16)
-    }
-  }
-
   private applyViewState(next: ChatViewState): void {
     const beforeSessionId = this.currentSessionId;
     const wasGenerating = this.isGenerating();
@@ -678,33 +634,33 @@ export struct ChatPage {
 
   @Builder
   private modelEffortDropdown(): void {
-    Column({ space: TangbaoTokens.space.xs }) {
+    Column({ space: 0 }) {
       Text('模型')
-        .fontSize(this.textSize(11))
+        .fontSize(this.textSize(10))
         .fontColor(this.palette.textSecondary)
         .maxFontScale(1.5)
-        .padding({ left: TangbaoTokens.space.sm, top: TangbaoTokens.space.xs })
+        .padding({ left: TangbaoTokens.space.sm, top: TangbaoTokens.space.xs, bottom: 2 })
+        .alignSelf(ItemAlign.Start)
         .accessibilityText('选择模型')
 
       if (modelIsAvailable(this.availableModelKinds, 'terra')) {
         Button() {
-        Row({ space: TangbaoTokens.space.sm }) {
-          this.modelSelectionMark('terra')
-          Text(displayModel('terra'))
-            .fontSize(this.textSize(TangbaoTokens.type.caption))
-            .fontColor(this.selectedModel === 'terra' ? this.palette.primary : this.palette.textPrimary)
-            .fontWeight(FontWeight.Medium)
-            .maxFontScale(1.6)
+          Row() {
+            Text(displayModel('terra'))
+              .fontSize(this.textSize(TangbaoTokens.type.caption))
+              .fontColor(this.selectedModel === 'terra' ? this.palette.primary : this.palette.textPrimary)
+              .fontWeight(FontWeight.Medium)
+              .maxFontScale(1.6)
+          }
+          .width('100%')
+          .height(TangbaoTokens.control.compactTouchTarget)
+          .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
+          .backgroundColor(this.selectedModel === 'terra' ? this.palette.primarySoft : Color.Transparent)
+          .borderRadius(9)
+          .alignItems(VerticalAlign.Center)
         }
         .width('100%')
-        .height('100%')
-        .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
-        .backgroundColor(this.selectedModel === 'terra' ? this.palette.primarySoft : Color.Transparent)
-        .borderRadius(9)
-        .alignItems(VerticalAlign.Center)
-        }
-        .width('100%')
-        .height(TangbaoTokens.control.minimumTouchTarget)
+        .height(TangbaoTokens.control.compactTouchTarget)
         .padding(0)
         .backgroundColor(Color.Transparent)
         .borderRadius(9)
@@ -714,23 +670,22 @@ export struct ChatPage {
 
       if (modelIsAvailable(this.availableModelKinds, 'sol')) {
         Button() {
-        Row({ space: TangbaoTokens.space.sm }) {
-          this.modelSelectionMark('sol')
-          Text(displayModel('sol'))
-            .fontSize(this.textSize(TangbaoTokens.type.caption))
-            .fontColor(this.selectedModel === 'sol' ? this.palette.primary : this.palette.textPrimary)
-            .fontWeight(FontWeight.Medium)
-            .maxFontScale(1.6)
+          Row() {
+            Text(displayModel('sol'))
+              .fontSize(this.textSize(TangbaoTokens.type.caption))
+              .fontColor(this.selectedModel === 'sol' ? this.palette.primary : this.palette.textPrimary)
+              .fontWeight(FontWeight.Medium)
+              .maxFontScale(1.6)
+          }
+          .width('100%')
+          .height(TangbaoTokens.control.compactTouchTarget)
+          .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
+          .backgroundColor(this.selectedModel === 'sol' ? this.palette.primarySoft : Color.Transparent)
+          .borderRadius(9)
+          .alignItems(VerticalAlign.Center)
         }
         .width('100%')
-        .height('100%')
-        .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
-        .backgroundColor(this.selectedModel === 'sol' ? this.palette.primarySoft : Color.Transparent)
-        .borderRadius(9)
-        .alignItems(VerticalAlign.Center)
-        }
-        .width('100%')
-        .height(TangbaoTokens.control.minimumTouchTarget)
+        .height(TangbaoTokens.control.compactTouchTarget)
         .padding(0)
         .backgroundColor(Color.Transparent)
         .borderRadius(9)
@@ -740,23 +695,22 @@ export struct ChatPage {
 
       if (modelIsAvailable(this.availableModelKinds, 'grok')) {
         Button() {
-        Row({ space: TangbaoTokens.space.sm }) {
-          this.modelSelectionMark('grok')
-          Text(displayModel('grok'))
-            .fontSize(this.textSize(TangbaoTokens.type.caption))
-            .fontColor(this.selectedModel === 'grok' ? this.palette.primary : this.palette.textPrimary)
-            .fontWeight(FontWeight.Medium)
-            .maxFontScale(1.6)
+          Row() {
+            Text(displayModel('grok'))
+              .fontSize(this.textSize(TangbaoTokens.type.caption))
+              .fontColor(this.selectedModel === 'grok' ? this.palette.primary : this.palette.textPrimary)
+              .fontWeight(FontWeight.Medium)
+              .maxFontScale(1.6)
+          }
+          .width('100%')
+          .height(TangbaoTokens.control.compactTouchTarget)
+          .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
+          .backgroundColor(this.selectedModel === 'grok' ? this.palette.primarySoft : Color.Transparent)
+          .borderRadius(9)
+          .alignItems(VerticalAlign.Center)
         }
         .width('100%')
-        .height('100%')
-        .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
-        .backgroundColor(this.selectedModel === 'grok' ? this.palette.primarySoft : Color.Transparent)
-        .borderRadius(9)
-        .alignItems(VerticalAlign.Center)
-        }
-        .width('100%')
-        .height(TangbaoTokens.control.minimumTouchTarget)
+        .height(TangbaoTokens.control.compactTouchTarget)
         .padding(0)
         .backgroundColor(Color.Transparent)
         .borderRadius(9)
@@ -764,21 +718,16 @@ export struct ChatPage {
           .onClick((): void => { this.runPageAction(this.chooseModelFromPopup('grok')); })
       }
 
-      Row()
-        .width('100%')
-        .height(1)
-        .backgroundColor(this.palette.outline)
-
       Text('思考强度')
-        .fontSize(this.textSize(11))
+        .fontSize(this.textSize(10))
         .fontColor(this.palette.textSecondary)
         .maxFontScale(1.5)
-        .padding({ left: TangbaoTokens.space.sm, top: TangbaoTokens.space.xs })
+        .padding({ left: TangbaoTokens.space.sm, top: TangbaoTokens.space.xs, bottom: 2 })
+        .alignSelf(ItemAlign.Start)
         .accessibilityText('选择思考强度')
 
       Button() {
-        Row({ space: TangbaoTokens.space.sm }) {
-          this.effortSelectionMark('medium')
+        Row() {
           Text('标准（推荐）')
             .fontSize(this.textSize(TangbaoTokens.type.caption))
             .fontColor(this.selectedEffort === 'medium' ? this.palette.primary : this.palette.textPrimary)
@@ -786,83 +735,79 @@ export struct ChatPage {
             .maxFontScale(1.6)
         }
         .width('100%')
-        .height('100%')
+        .height(TangbaoTokens.control.compactTouchTarget)
         .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
         .backgroundColor(this.selectedEffort === 'medium' ? this.palette.primarySoft : Color.Transparent)
         .borderRadius(9)
         .alignItems(VerticalAlign.Center)
       }
         .width('100%')
-        .height(TangbaoTokens.control.minimumTouchTarget)
+        .height(TangbaoTokens.control.compactTouchTarget)
         .padding(0)
         .backgroundColor(Color.Transparent)
         .accessibilityText('标准，推荐')
         .onClick((): void => { this.runPageAction(this.chooseEffortFromPopup('medium')); })
 
       Button() {
-        Row({ space: TangbaoTokens.space.sm }) {
-          this.effortSelectionMark('high')
+        Row() {
           Text('深入')
             .fontSize(this.textSize(TangbaoTokens.type.caption))
             .fontColor(this.selectedEffort === 'high' ? this.palette.primary : this.palette.textPrimary)
             .fontWeight(FontWeight.Medium)
             .maxFontScale(1.6)
+          Blank()
+          Text('更充分')
+            .fontSize(this.textSize(11))
+            .fontColor(this.palette.textSecondary)
+            .maxFontScale(1.5)
         }
         .width('100%')
-        .height('100%')
+        .height(TangbaoTokens.control.compactTouchTarget)
         .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
         .backgroundColor(this.selectedEffort === 'high' ? this.palette.primarySoft : Color.Transparent)
         .borderRadius(9)
         .alignItems(VerticalAlign.Center)
       }
         .width('100%')
-        .height(TangbaoTokens.control.minimumTouchTarget)
+        .height(TangbaoTokens.control.compactTouchTarget)
         .padding(0)
         .backgroundColor(Color.Transparent)
         .borderRadius(9)
         .accessibilityText('深入')
         .onClick((): void => { this.runPageAction(this.chooseEffortFromPopup('high')); })
 
-      Row()
-        .width('100%')
-        .height(1)
-        .backgroundColor(this.palette.outline)
-
       Button() {
-        Row({ space: TangbaoTokens.space.sm }) {
-          this.effortSelectionMark('xhigh')
-          Column({ space: 1 }) {
-            Text('最高')
-              .fontSize(this.textSize(TangbaoTokens.type.caption))
-              .fontColor(this.selectedEffort === 'xhigh' ? this.palette.primary : this.palette.textPrimary)
-              .fontWeight(FontWeight.Medium)
-              .maxFontScale(1.6)
-            Text('更慢 / 消耗更多')
-              .fontSize(this.textSize(11))
-              .fontColor(this.palette.textSecondary)
-              .maxFontScale(1.5)
-          }
+        Row() {
+          Text('最高')
+            .fontSize(this.textSize(TangbaoTokens.type.caption))
+            .fontColor(this.selectedEffort === 'xhigh' ? this.palette.primary : this.palette.textPrimary)
+            .fontWeight(FontWeight.Medium)
+            .maxFontScale(1.6)
+          Blank()
+          Text('更慢 · 消耗更多')
+            .fontSize(this.textSize(11))
+            .fontColor(this.palette.textSecondary)
+            .maxFontScale(1.5)
         }
         .width('100%')
-        .height('100%')
+        .height(TangbaoTokens.control.compactTouchTarget)
         .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm })
         .backgroundColor(this.selectedEffort === 'xhigh' ? this.palette.primarySoft : Color.Transparent)
         .borderRadius(9)
-        .alignItems(VerticalAlign.Center)
       }
         .width('100%')
-        .height(56)
+        .height(TangbaoTokens.control.compactTouchTarget)
         .padding(0)
         .backgroundColor(Color.Transparent)
         .borderRadius(9)
         .accessibilityText('最高，响应更慢且消耗更多')
         .onClick((): void => { this.runPageAction(this.chooseEffortFromPopup('xhigh')); })
     }
-    .width(250)
-    .padding(TangbaoTokens.space.sm)
+    .width(216)
+    .padding(TangbaoTokens.space.xs)
     .backgroundColor(this.palette.surface)
     .border({ width: 0.5, color: this.palette.outline })
-    .borderRadius(15)
+    .borderRadius(TangbaoTokens.radius.chip)
   }
 
   @Builder
@@ -1132,7 +1077,17 @@ export struct ChatPage {
 
         Row() {
           Button() {
-            this.attachmentIcon(this.palette.textSecondary)
+            Stack({ alignContent: Alignment.Center }) {
+              Row()
+                .width(32)
+                .height(32)
+                .backgroundColor(this.palette.surface)
+                .border({ width: 0.5, color: this.palette.outline })
+                .borderRadius(TangbaoTokens.radius.pill)
+              this.attachmentIcon(this.palette.textSecondary)
+            }
+            .width(TangbaoTokens.control.minimumTouchTarget)
+            .height(TangbaoTokens.control.minimumTouchTarget)
           }
             .width(TangbaoTokens.control.minimumTouchTarget)
             .height(TangbaoTokens.control.minimumTouchTarget)
@@ -1155,31 +1110,40 @@ export struct ChatPage {
             .accessibilityText('聊天输入框')
             .onChange((value: string): void => { this.draft = value; })
           Button() {
-            if (this.isGenerating()) {
-              this.stopIcon('#FFFFFF')
-            } else {
-              this.sendIcon('#FFFFFF')
+            Stack({ alignContent: Alignment.Center }) {
+              Row()
+                .width(32)
+                .height(32)
+                .backgroundColor(this.palette.primary)
+                .borderRadius(TangbaoTokens.radius.pill)
+              if (this.isGenerating()) {
+                this.stopIcon('#FFFFFF')
+              } else {
+                this.sendIcon('#FFFFFF')
+              }
             }
+            .width(TangbaoTokens.control.minimumTouchTarget)
+            .height(TangbaoTokens.control.minimumTouchTarget)
           }
             .width(TangbaoTokens.control.minimumTouchTarget)
             .height(TangbaoTokens.control.minimumTouchTarget)
             .padding(0)
             .enabled(this.isGenerating() || this.draft.trim().length > 0 || this.draftAttachments.length > 0)
-            .backgroundColor(this.palette.primary)
-            .borderRadius(13)
+            .backgroundColor(Color.Transparent)
+            .borderRadius(TangbaoTokens.radius.pill)
             .accessibilityText(this.isGenerating() ? '停止生成' : '发送消息')
             .onClick((): void => { this.runPageAction(this.sendOrStop()); })
         }
         .width('100%')
         .height(TangbaoTokens.control.minimumTouchTarget)
         .alignItems(VerticalAlign.Center)
+        .backgroundColor(this.palette.surfaceMuted)
+        .border({ width: 0.5, color: this.palette.outline })
+        .borderRadius(TangbaoTokens.radius.card)
       }
       .width('100%')
       .constraintSize({ minHeight: 64 })
-      .padding({ left: TangbaoTokens.space.sm, right: TangbaoTokens.space.sm, top: TangbaoTokens.space.sm, bottom: TangbaoTokens.space.sm })
-      .backgroundColor(this.palette.surfaceMuted)
-      .border({ width: 0.5, color: this.palette.outline })
-      .borderRadius(TangbaoTokens.radius.card)
+      .justifyContent(FlexAlign.Center)
     }
     .width('100%')
   }

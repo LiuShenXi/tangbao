@@ -8,25 +8,54 @@ events needed for replay; it is not a chat-history service.
 
 ## Local development
 
-Requirements: Node 20.14+, Docker Compose, and a generated local `.env`.
-Never reuse a production key or API credential in this directory.
+Requirements: Node 20.14+, Docker Compose, and OpenSSL. Never reuse a
+production key or API credential in this directory.
 
-```powershell
-Set-Location relay
-Copy-Item .env.example .env
-# Replace both placeholder secret values with unique 32-byte base64 values.
-docker compose up --build
+```bash
+cd relay
+./scripts/start-local-https.sh -d
 ```
 
-The local database is private to the Compose network. The API listens on its
-internal port `8080` and Compose publishes it only to an automatically selected
-loopback port by default; it is intentionally not a production ingress
-configuration. Discover the local address with `docker compose port api 8080`.
-To pin an available loopback port for local tooling, set
-`RELAY_API_HOST_PORT` before starting Compose. Use the service with a local mock
-HTTPS provider when testing profile saves or worker streaming. Real model
-credentials are neither needed nor supplied for the relay's unit and contract
-tests.
+The script creates ignored `relay/.env` values with fresh, distinct 32-byte
+base64 master/session secrets when it is absent. It also creates an ignored
+local root CA and a leaf certificate with IP SANs `10.0.2.2` and `127.0.0.1` under
+`relay/local-tls/`. Existing files are retained so a debug build can continue
+to trust the same CA. The HTTPS proxy is published only as
+`127.0.0.1:8443` (or the ignored `.env` value of `RELAY_HTTPS_HOST_PORT`).
+The API itself remains private to the Compose network in this local-HTTPS
+override.
+
+For an HDC-connected emulator, forward its loopback port to the host loopback
+port (replace `<target>` with the HDC target identifier):
+
+```bash
+hdc -t <target> rport tcp:8443 tcp:8443
+```
+
+Then build the debug HAP with `https://127.0.0.1:8443` and the generated root
+CA. The injected CA is deliberately build-local and the generated configuration
+resets after the build:
+
+```bash
+../scripts/build-macos.sh assembleApp \
+  --relay-ingress 'https://127.0.0.1:8443' \
+  --relay-ca-pem relay/local-tls/relay-dev-root-ca.crt
+```
+
+If an earlier generated leaf certificate lacks either IP SAN, leave the root CA
+in place, remove only the ignored leaf pair, and recreate it. This preserves
+the trust anchor while issuing the corrected server certificate:
+
+```bash
+rm -f relay/local-tls/relay-dev-server.key relay/local-tls/relay-dev-server.crt
+./relay/scripts/start-local-https.sh --prepare
+```
+
+The local TLS endpoint is solely for this emulator workflow. It is not a
+production ingress and must not be exposed beyond loopback. Use the service
+with a local mock HTTPS provider when testing profile saves or worker
+streaming. Real model credentials are neither needed nor supplied for the
+relay's unit and contract tests.
 
 For a non-container process, set the same environment variables and run:
 
@@ -55,6 +84,25 @@ Required runtime inputs:
 `RELAY_JOB_RETENTION_DAYS` is bounded to 1 through 7 and defaults to 7.
 `RELAY_JOB_MAX_MS` defaults to 30 minutes. The API refuses weak/missing
 secrets at startup; `.env` is ignored by git.
+
+## Production Compose and HTTPS ingress
+
+`compose.production.yaml` runs an isolated PostgreSQL volume, API, and worker.
+The API binds only to `127.0.0.1:${RELAY_API_HOST_PORT}`; a separately managed
+HTTPS reverse proxy is the only public ingress. Generate fresh production
+values for `RELAY_POSTGRES_PASSWORD`, `RELAY_MASTER_KEYS`, and
+`RELAY_SESSION_SECRET` on the server, then start it with:
+
+```bash
+docker compose -f compose.production.yaml up -d --build
+```
+
+The proxy must route a dedicated HTTPS origin or path prefix to that loopback
+port, preserve `Host` and `X-Forwarded-*` headers, disable proxy buffering,
+accept uploads up to 10 MiB, and allow a 35-minute upstream read timeout. Do
+not publish PostgreSQL or the relay API directly. A mobile build receives the
+public HTTPS ingress (including a path prefix when used) with
+`--relay-ingress`; no server secret or provider key belongs in the HAP.
 
 ## Mobile API contract
 

@@ -10,7 +10,7 @@ import {
   SettingsCommitInput
 } from '../../../main/ets/application/configuration/ConfigurationContracts';
 import { AppSettingsRepository, PreferenceStore } from '../../../main/ets/infrastructure/preferences/PreferencePolicy';
-import { ApiKeyVaultPort, ChatRepositoryPort, RelayProfilePort } from '../../../main/ets/domain/ports/ChatPorts';
+import { ApiKeyVaultPort, ChatRepositoryPort, RelayAuthenticationPort, RelayProfilePort } from '../../../main/ets/domain/ports/ChatPorts';
 import {
   Attachment,
   ChatMessage,
@@ -19,7 +19,8 @@ import {
   ToolActivity
 } from '../../../main/ets/domain/chat/ChatEntities';
 import { ModelKind } from '../../../main/ets/domain/model/ModelProfile';
-import { RelayEvent, RelayEventApplyResult, RelayJobBinding, RelayJobDescriptor, RelayProfile, RelayProfileUpsert, RelayProfileValidationResult, RelaySubmissionCandidate } from '../../../main/ets/domain/relay/RelayContracts';
+import { RelayAuthenticationState, RelayEvent, RelayEventApplyResult, RelayJobBinding, RelayJobDescriptor, RelayOperationFailure, RelayProfile, RelayProfileUpsert, RelayProfileValidationResult, RelaySubmissionCandidate } from '../../../main/ets/domain/relay/RelayContracts';
+import { appError } from '../../../main/ets/domain/common/AppError';
 
 class FakePreferenceStore implements PreferenceStore {
   readonly strings: Map<string, string> = new Map<string, string>();
@@ -179,6 +180,21 @@ class FakeRelayProfiles implements RelayProfilePort {
   }
 
   async removeProfile(kind: ModelKind): Promise<void> { this.profiles.delete(kind); }
+}
+
+class FakeRelayAuthentication implements RelayAuthenticationPort {
+  loginFailure: RelayOperationFailure | undefined = undefined;
+
+  isConfigured(): boolean { return true; }
+  async restore(): Promise<RelayAuthenticationState> { return { signedIn: false }; }
+  async register(_email: string, _password: string): Promise<RelayAuthenticationState> { return { signedIn: true }; }
+  async login(_email: string, _password: string): Promise<RelayAuthenticationState> {
+    if (this.loginFailure !== undefined) {
+      throw this.loginFailure;
+    }
+    return { signedIn: true };
+  }
+  async signOut(): Promise<void> {}
 }
 
 export async function verifyProbeSanitizesWrongUrlAuthAndTimeout(): Promise<void> {
@@ -357,6 +373,24 @@ export async function verifyRelayProfilesKeepIndependentUrlsAndRefreshSafeState(
   assertCondition(safeProbeMessage('invalid') === '\u670D\u52A1\u5730\u5740\u6216\u6A21\u578B\u914D\u7F6E\u65E0\u6548\u3002', 'Configuration errors must use correct Chinese copy.');
 }
 
+export async function verifyLoginMapsSafeAuthenticationFailureToInvalidCredentials(): Promise<void> {
+  const events: Array<string> = [];
+  const authentication = new FakeRelayAuthentication();
+  authentication.loginFailure = new RelayOperationFailure(appError('authentication', 'fixture-only authentication message', false, 'relay_auth'));
+  const service = new ConfigurationService(
+    new AppSettingsRepository(new FakePreferenceStore(events)), new FakeVault(events), new FakeProbe(), new FakeChatRepository(),
+    undefined, undefined, authentication
+  );
+  try {
+    await service.login({ email: 'fixture-login@example.test', password: 'fixture-password' });
+  } catch (error) {
+    assertCondition(error instanceof ConfigurationFailure && error.code === 'invalid_credentials', 'A safe relay authentication failure must become the typed invalid-credentials result, not a generic save failure.');
+    assertCondition(error instanceof ConfigurationFailure && error.message.indexOf('fixture-only') < 0, 'The configuration error must not retain the upstream or transport message.');
+    return;
+  }
+  throw new Error('A rejected relay login must not be reported as a successful sign-in.');
+}
+
 export async function verifyClearChatsAndResetAllStayDistinctAndNeverRedisplaySecrets(): Promise<void> {
   const events: Array<string> = [];
   const store = new FakePreferenceStore(events);
@@ -467,6 +501,7 @@ export const CONFIGURATION_CONTRACT_CASES: Array<ConfigurationContractCase> = [
   { name: 'saves one configured model without requiring the other', verify: verifySettingsDoesNotRequireAnUnconfiguredModel },
   { name: 'submits relay profiles only for configured or replacement models', verify: verifyRelaySettingsSaveOnlyConfiguredOrReplacementModels },
   { name: 'keeps relay profile URLs independent and refreshes safe test state', verify: verifyRelayProfilesKeepIndependentUrlsAndRefreshSafeState },
+  { name: 'maps rejected relay login to an enumeration-safe credential result', verify: verifyLoginMapsSafeAuthenticationFailureToInvalidCredentials },
   { name: 'keeps clear chats distinct from reset and never re-displays secrets', verify: verifyClearChatsAndResetAllStayDistinctAndNeverRedisplaySecrets },
   { name: 'keeps onboarding complete until the final credential is cleared', verify: verifyClearingOneCredentialKeepsOnboardingComplete }
 ];

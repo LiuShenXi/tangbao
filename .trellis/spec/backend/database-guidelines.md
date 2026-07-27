@@ -7,7 +7,7 @@
 - **Trigger:** changing a table, migration, repository operation, attachment path, draft checkpoint, or deletion/cleanup behavior.
 - **Scope:** `entry/src/main/ets/infrastructure/persistence/`; its public domain boundary is `ChatRepositoryPort` in `domain/ports/ChatPorts.ets`.
 - `TangbaoDatabase` is the sole `@kit.ArkData` `relationalStore` owner. UI and application code receive entities and `ChatRepositoryPort`, never `RdbStore`, `ResultSet`, SQL rows, or filesystem paths.
-- The current database is `tangbao-chat.db` at `TANGBAO_SCHEMA_VERSION = 5`. Migrations must preserve chat history: do not drop/recreate a database as recovery.
+- The current database is `tangbao-chat.db` at `TANGBAO_SCHEMA_VERSION = 6`. Migrations must preserve chat history: do not drop/recreate a database as recovery.
 
 ## 2. Signatures
 
@@ -37,7 +37,7 @@ Use SQL parameter arrays (`?` plus `SqlValue`) and the repository methods above.
 
 ### Schema and versioning
 
-`SCHEMA_V1_SQL` through `SCHEMA_V5_SQL` in `PersistenceContracts.ets` define the migration history:
+`SCHEMA_V1_SQL` through `SCHEMA_V6_SQL` in `PersistenceContracts.ets` define the migration history:
 
 | Version | Contract |
 | --- | --- |
@@ -46,8 +46,9 @@ Use SQL parameter arrays (`?` plus `SqlValue`) and the repository methods above.
 | v3 | Adds `attachments.thumbnail_path`, `width`, `height`, and `byte_size`. Legacy zero dimensions are readable; all new normalized attachments have positive dimensions. |
 | v4 | Adds nullable `messages.reasoning_summary` plus `relay_jobs`: opaque local assistant/client/relay identifiers, selected profile revision, cursor, and relay state. No legacy row is converted or uploaded. |
 | v5 | Adds `relay_jobs.user_message_id`, bounded opaque `upload_ids`, and `acknowledged_at`. These associate an idempotent retry with its original turn/uploads and distinguish terminal delivery that still needs relay acknowledgement. |
+| v6 | Rebuilds only `sessions` and `messages` in the same transaction to widen their `model_kind` CHECK to Grok, copies every existing row before the legacy tables are removed, then recreates their indexes. This is a constraint migration, not a database reset. |
 
-`migrateTangbaoSchema()` accepts only `PRAGMA user_version` 0 through 5; runs all needed statements and the version bump in one `transaction`; and rejects any other version as `PersistenceFailure('migration_unsupported')`. A version-zero store may already contain a subset of additive v2-v5 columns after an interrupted open: rerun v1 `CREATE IF NOT EXISTS`, inspect each additive column with `PRAGMA table_info`, and add only missing columns. Never delete, rebuild, or overwrite existing rows to repair that state.
+`migrateTangbaoSchema()` accepts only `PRAGMA user_version` 0 through 6; runs all needed statements and the version bump in one `transaction`; and rejects any other version as `PersistenceFailure('migration_unsupported')`. A version-zero store may already contain a subset of additive v2-v5 columns after an interrupted open: rerun v1 `CREATE IF NOT EXISTS`, inspect each additive column with `PRAGMA table_info`, and add only missing columns. The v6 structural migration may replace only its two temporary table definitions after copying every row; it never deletes, overwrites, or resets chat history.
 
 No RDB table or column may store API keys, bearer headers, Data URLs/Base64, picker URIs, raw provider payloads, or diagnostics. `Attachment` persists `normalized_path`/`thumbnail_path`, `mime_type`, dimensions, byte size, and origin only.
 

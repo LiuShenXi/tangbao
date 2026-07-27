@@ -103,9 +103,13 @@ const historyItemSchema = z.object({
 }).strict();
 export type HistoryItem = z.infer<typeof historyItemSchema>;
 
+const clientTurnIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
+
 export const createJobInputSchema = z.object({
-  clientTurnId: z.string().uuid(),
-  sessionId: z.string().uuid(),
+  clientTurnId: clientTurnIdSchema,
+  // Older local clients supplied their conversation id here. The server
+  // deliberately ignores it and binds the job to the authenticated session.
+  sessionId: z.string().min(1).max(128).optional(),
   profileKind: modelKindSchema,
   history: z.array(historyItemSchema).max(24),
   input: boundedMessage(16_000),

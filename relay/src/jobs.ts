@@ -78,7 +78,7 @@ export class JobService {
     private readonly jobMaxMs: number
   ) {}
 
-  public async create(userId: string, input: CreateJobInput): Promise<JobDescriptor> {
+  public async create(userId: string, relaySessionId: string, input: CreateJobInput): Promise<JobDescriptor> {
     const fingerprint = hmacFingerprint(this.fingerprintKey, fingerprintPayload(input));
     const existing = await this.findByTurn(userId, input.clientTurnId);
     if (existing !== undefined) return matchExisting(existing, fingerprint);
@@ -105,7 +105,7 @@ export class JobService {
            ON CONFLICT (user_id, client_turn_id) DO NOTHING
            RETURNING ${jobColumns()}`,
           [
-            jobId, userId, input.clientTurnId, input.sessionId, input.profileKind, profile.projection.revision,
+            jobId, userId, input.clientTurnId, relaySessionId, input.profileKind, profile.projection.revision,
             fingerprint, encrypted.ciphertext, encrypted.nonce, encrypted.tag, encrypted.version,
             this.retentionMs
           ]
@@ -465,7 +465,6 @@ function matchExisting(row: JobRow, fingerprint: string): JobDescriptor {
 
 function fingerprintPayload(input: CreateJobInput): string {
   return JSON.stringify({
-    sessionId: input.sessionId,
     profileKind: input.profileKind,
     history: input.history,
     input: input.input,

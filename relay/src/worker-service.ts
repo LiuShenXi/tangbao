@@ -70,6 +70,15 @@ export class RelayWorker {
           if (streamTerminal) break;
         }
         if (!streamTerminal) {
+          for (const event of decoder.finish()) {
+            const appended = await this.jobs.append(job.id, event);
+            if (appended?.type === 'terminal') {
+              streamTerminal = true;
+              break;
+            }
+          }
+        }
+        if (!streamTerminal) {
           await this.jobs.terminal(job.id, 'failed', timeoutExpired
             ? providerError('job_timeout', true)
             : providerError('upstream_protocol_error', true));

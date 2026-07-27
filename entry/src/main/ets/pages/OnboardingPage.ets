@@ -67,7 +67,7 @@ export struct OnboardingPage {
 
   private failureMessage(error: Object): string {
     if (error instanceof ConfigurationFailure) {
-      if (error.code === 'invalid_draft' || error.code === 'service_unavailable' || error.code === 'save_failed') {
+      if (error.code === 'invalid_draft' || error.code === 'invalid_credentials' || error.code === 'service_unavailable' || error.code === 'save_failed') {
         return accountAuthMessage(this.authMode, error.code);
       }
     }

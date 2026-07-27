@@ -1,0 +1,16 @@
+services:
+  # The API remains private to the Compose network for emulator HTTPS testing.
+  api:
+    ports: !reset []
+
+  local-https:
+    image: nginx:1.27.1-alpine
+    depends_on:
+      api:
+        condition: service_started
+    ports:
+      # Docker Desktop exposes this to the HarmonyOS emulator as 10.0.2.2:8443.
+      - "127.0.0.1:${RELAY_HTTPS_HOST_PORT:-8443}:8443"
+    volumes:
+      - ./local-https/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./local-tls:/etc/nginx/tls:ro

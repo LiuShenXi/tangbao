@@ -18,9 +18,9 @@ import {
 } from '../../../main/ets/infrastructure/preferences/PreferencePolicy';
 import { RelayEventDecoder } from '../../../main/ets/infrastructure/network/RelayEventDecoder';
 import { RelayClientConfiguration, normalizeRelayBaseUrl } from '../../../main/ets/infrastructure/network/RelayClientConfiguration';
-import { RelayClientFailure, RelayHttpGateway, RelayHttpResponse, RelayNetworkAdapter, RelayStreamListener } from '../../../main/ets/infrastructure/network/RelayNetworkAdapter';
+import { RelayClientFailure, RelayHttpGateway, RelayHttpResponse, RelayNetworkAdapter } from '../../../main/ets/infrastructure/network/RelayNetworkAdapter';
 import { RefreshCredentialVaultPort } from '../../../main/ets/domain/ports/ChatPorts';
-import { RelayEvent, RelayEventObserver, RelayProfileUpsert, RelaySubscription } from '../../../main/ets/domain/relay/RelayContracts';
+import { RelayEvent, RelayEventObserver, RelayProfileUpsert } from '../../../main/ets/domain/relay/RelayContracts';
 import { relayBuildConfiguration } from '../../../main/ets/generated/RelayBuildConfiguration';
 
 class FakeAssetGateway implements AssetStoreGateway {
@@ -162,20 +162,20 @@ class FakeRefreshCredentialVault implements RefreshCredentialVaultPort {
   }
 }
 
-class FakeRelaySubscription implements RelaySubscription {
-  close(): void {}
-}
+class CapturingRelayObserver implements RelayEventObserver {
+  readonly events: Array<RelayEvent> = [];
+  readonly states: Array<string> = [];
 
-class FakeRelayObserver implements RelayEventObserver {
-  onEvent(_event: RelayEvent): void {}
-  onConnectionState(_state: 'connected' | 'recovering' | 'offline'): void {}
+  onEvent(event: RelayEvent): void { this.events.push(event); }
+  onConnectionState(state: 'connected' | 'recovering' | 'offline'): void { this.states.push(state); }
 }
 
 class FakeRelayGateway implements RelayHttpGateway {
   readonly jobAuthorizations: Array<string> = [];
   readonly requestCaData: Array<string | undefined> = [];
   readonly requestUrls: Array<string> = [];
-  readonly streamCaData: Array<string | undefined> = [];
+  bufferedEvents: string | undefined = undefined;
+  accessTokenExpiresAt = Date.now() + 60_000;
   refreshes = 0;
   nextJobStatus = 200;
 
@@ -184,7 +184,7 @@ class FakeRelayGateway implements RelayHttpGateway {
     this.requestUrls.push(url);
     if (url.indexOf('/v1/auth/refresh') >= 0) {
       this.refreshes += 1;
-      return { statusCode: 200, body: relaySessionBody(this.refreshes) };
+      return { statusCode: 200, body: relaySessionBody(this.refreshes, this.accessTokenExpiresAt) };
     }
     if (authorization !== undefined) {
       this.jobAuthorizations.push(authorization);
@@ -192,12 +192,10 @@ class FakeRelayGateway implements RelayHttpGateway {
     if (this.nextJobStatus !== 200) {
       return { statusCode: this.nextJobStatus, body: '' };
     }
+    if (url.indexOf('/events?') >= 0) {
+      return { statusCode: 200, body: this.bufferedEvents ?? '' };
+    }
     return { statusCode: 200, body: '{"id":"relay-job","state":"queued","lastSequence":0,"profileRevision":1}' };
-  }
-
-  stream(_url: string, _authorization: string, _listener: RelayStreamListener, caPem?: string): RelaySubscription {
-    this.streamCaData.push(caPem);
-    return new FakeRelaySubscription();
   }
 }
 
@@ -205,9 +203,9 @@ const ACCESS_FIELD = 'access' + 'Token';
 const ACCESS_EXPIRY_FIELD = 'access' + 'Token' + 'ExpiresAt';
 const REFRESH_FIELD = 'refresh' + 'Token';
 
-function relaySessionBody(sequence: number): string {
+function relaySessionBody(sequence: number, accessTokenExpiresAt: number): string {
   return '{"' + ACCESS_FIELD + '":"relay-access-' + sequence.toString() + '","' +
-    ACCESS_EXPIRY_FIELD + '":' + (1000 + sequence).toString() + ',"sessionId":"session-' + sequence.toString() + '","' +
+    ACCESS_EXPIRY_FIELD + '":' + accessTokenExpiresAt.toString() + ',"sessionId":"session-' + sequence.toString() + '","' +
     REFRESH_FIELD + '":"relay-refresh-' + sequence.toString() + '"}';
 }
 
@@ -372,13 +370,43 @@ export async function verifyRelayRefreshesAccessPerOperationAndMapsSafeFailures(
   throw new Error('An unconfigured relay install must reject job access.');
 }
 
-export async function verifyRelayPassesTheOptionalDebugCaToRequestsAndStreams(): Promise<void> {
+export async function verifyRelayPassesTheOptionalDebugCaToReplayBatches(): Promise<void> {
   const gateway = new FakeRelayGateway();
+  gateway.bufferedEvents = 'id: 1\nevent: terminal\ndata: {"seq":1,"type":"terminal","status":"completed"}\n\n';
   const adapter = new RelayNetworkAdapter(new RelayClientConfiguration('https://relay.example.test', 'debug-only-ca'), new FakeRefreshCredentialVault('stored-refresh'), gateway);
   await adapter.getJob('relay-job');
-  await adapter.replay('relay-job', 0, new FakeRelayObserver());
-  assertCondition(gateway.requestCaData.length === 3 && gateway.requestCaData.every((value: string | undefined): boolean => value === 'debug-only-ca'), 'The debug CA must reach every NetworkKit request, including access refresh.');
-  assertCondition(gateway.streamCaData.length === 1 && gateway.streamCaData[0] === 'debug-only-ca', 'The debug CA must reach NetworkKit streaming subscriptions.');
+  await adapter.replay('relay-job', 0, new CapturingRelayObserver());
+  await settleRelay();
+  assertCondition(gateway.requestCaData.length === 4 && gateway.requestCaData.every((value: string | undefined): boolean => value === 'debug-only-ca'), 'The debug CA must reach access refresh, ordinary requests, and finite replay batches.');
+  assertCondition(gateway.requestUrls.some((url: string): boolean => url.indexOf('/events?afterSequence=0&once=1') >= 0), 'Replay must use the bounded once=1 event endpoint instead of NetworkKit GET SSE callbacks.');
+}
+
+export async function verifyRelayPollsFiniteBatchesInSequenceUntilTerminal(): Promise<void> {
+  const gateway = new FakeRelayGateway();
+  gateway.bufferedEvents = 'id: 1\nevent: text_delta\ndata: {"seq":1,"type":"text_delta","delta":"recovered"}\n\n' +
+    'id: 2\nevent: terminal\ndata: {"seq":2,"type":"terminal","status":"completed"}\n\n';
+  const observer = new CapturingRelayObserver();
+  const adapter = new RelayNetworkAdapter(new RelayClientConfiguration('https://relay.example.test'), new FakeRefreshCredentialVault('stored-refresh'), gateway);
+  await adapter.replay('relay-job', 0, observer);
+  await settleRelay();
+  assertCondition(
+    observer.events.length === 2 && observer.events[0].type === 'text_delta' &&
+      observer.events[1].type === 'terminal' && observer.states[0] === 'recovering',
+    'Finite replay batches must deliver safe events through the one SSE decoder boundary and stop at terminal.'
+  );
+}
+
+export async function verifyRelayRefreshesAnExpiringAccessTokenBeforeFiniteReplay(): Promise<void> {
+  const gateway = new FakeRelayGateway();
+  gateway.accessTokenExpiresAt = Date.now();
+  gateway.bufferedEvents = 'id: 1\nevent: terminal\ndata: {"seq":1,"type":"terminal","status":"completed"}\n\n';
+  const adapter = new RelayNetworkAdapter(new RelayClientConfiguration('https://relay.example.test'), new FakeRefreshCredentialVault('stored-refresh'), gateway);
+  await adapter.replay('relay-job', 0, new CapturingRelayObserver());
+  await settleRelay();
+  assertCondition(
+    gateway.refreshes === 2 && gateway.jobAuthorizations[0] === 'Bearer relay-access-2',
+    'Finite replay must refresh an expiring access token before the next bounded event request.'
+  );
 }
 
 export async function verifyRelayValidatesDraftProfilesWithoutSavingThem(): Promise<void> {
@@ -401,6 +429,12 @@ export async function verifyRelayValidatesDraftProfilesWithoutSavingThem(): Prom
 
 function testProfileCredential(): string {
   return 'fixture-profile-key';
+}
+
+async function settleRelay(): Promise<void> {
+  for (let index = 0; index < 48; index += 1) {
+    await Promise.resolve();
+  }
 }
 
 export async function verifyRelayTerminalDecoderMapsSafeRetryableCategories(): Promise<void> {
@@ -459,7 +493,9 @@ export const INFRASTRUCTURE_CONTRACT_CASES: Array<InfrastructureContractCase> = 
   { name: 'preserves normalized relay delta whitespace', verify: verifyRelayDecoderPreservesNormalizedDeltaWhitespace },
   { name: 'requires a configured injected HTTPS relay ingress', verify: verifyRelayConfigurationRequiresAnInjectedHttpsInstallValue },
   { name: 'refreshes relay access per operation and maps safe failures', verify: verifyRelayRefreshesAccessPerOperationAndMapsSafeFailures },
-  { name: 'passes an optional debug CA to relay requests and streams', verify: verifyRelayPassesTheOptionalDebugCaToRequestsAndStreams },
+  { name: 'passes an optional debug CA to finite relay replay batches', verify: verifyRelayPassesTheOptionalDebugCaToReplayBatches },
+  { name: 'polls finite relay batches until terminal without native GET SSE callbacks', verify: verifyRelayPollsFiniteBatchesInSequenceUntilTerminal },
+  { name: 'refreshes expiring relay access before a finite replay batch', verify: verifyRelayRefreshesAnExpiringAccessTokenBeforeFiniteReplay },
   { name: 'validates profile drafts without saving them', verify: verifyRelayValidatesDraftProfilesWithoutSavingThem },
   { name: 'maps safe retryable relay terminal categories', verify: verifyRelayTerminalDecoderMapsSafeRetryableCategories }
 ];

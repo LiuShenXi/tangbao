@@ -18,7 +18,7 @@ import {
 import { ConfigurationPageService } from './ApplicationRuntime';
 import { UsageStatisticsPort } from '../usage/UsageStatistics';
 import { TokenUsageSummary, emptyTokenUsageSummary } from '../../domain/usage/TokenUsagePolicy';
-import { RelayProfile } from '../../domain/relay/RelayContracts';
+import { RelayOperationFailure, RelayProfile } from '../../domain/relay/RelayContracts';
 
 type VerifiedRevision = Map<ModelKind, number>;
 
@@ -364,7 +364,13 @@ export class ConfigurationService implements ConfigurationPageService {
       }
       if (this.chatRuntime !== undefined) { await this.chatRuntime.refreshConfiguration(); }
       return { signedIn: true };
-    } catch (_) {
+    } catch (error) {
+      // Login deliberately gives the same local result for an absent account
+      // and a wrong password. The relay has already reduced both to a safe
+      // authentication category, so this remains enumeration-safe.
+      if (error instanceof RelayOperationFailure && error.error.kind === 'authentication') {
+        throw new ConfigurationFailure('invalid_credentials');
+      }
       throw new ConfigurationFailure('save_failed');
     }
   }

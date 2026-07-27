@@ -57,7 +57,7 @@ function messageForPersistenceFailure(
 }
 
 export const TANGBAO_DATABASE_NAME: string = 'tangbao-chat.db';
-export const TANGBAO_SCHEMA_VERSION: number = 5;
+export const TANGBAO_SCHEMA_VERSION: number = 6;
 export const ATTACHMENTS_DIRECTORY: string = 'attachments';
 export const DRAFT_CHECKPOINT_DELAY_MS: number = 750;
 
@@ -169,6 +169,47 @@ export const SCHEMA_V5_SQL: Array<string> = [
   "ALTER TABLE relay_jobs ADD COLUMN upload_ids TEXT NOT NULL DEFAULT ''",
   'ALTER TABLE relay_jobs ADD COLUMN acknowledged_at INTEGER NULL',
   'CREATE INDEX IF NOT EXISTS idx_relay_jobs_ack_pending ON relay_jobs(acknowledged_at, state, updated_at)'
+];
+
+/**
+ * Early v5 installs predate the Grok profile and constrain session/message
+ * model kinds to Terra/Sol. SQLite cannot widen a CHECK in place, so rebuild
+ * only those two tables inside the schema transaction, copy every row, then
+ * recreate their indexes. The database itself and all chat history remain.
+ */
+export const SCHEMA_V6_SQL: Array<string> = [
+  'ALTER TABLE sessions RENAME TO sessions_v5',
+  'ALTER TABLE messages RENAME TO messages_v5',
+  `CREATE TABLE sessions (
+    id TEXT PRIMARY KEY NOT NULL,
+    title TEXT NOT NULL,
+    model_kind TEXT NOT NULL CHECK (model_kind IN ('terra', 'sol', 'grok')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE messages (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    text TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'streaming', 'completed', 'failed', 'cancelled', 'interrupted')),
+    model_kind TEXT NULL CHECK (model_kind IN ('terra', 'sol', 'grok')),
+    model_id TEXT NULL,
+    reasoning_effort TEXT NULL CHECK (reasoning_effort IN ('medium', 'high', 'xhigh')),
+    input_tokens INTEGER NULL,
+    output_tokens INTEGER NULL,
+    total_tokens INTEGER NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    stream_owner TEXT NULL,
+    reasoning_summary TEXT NULL
+  )`,
+  'INSERT INTO sessions (id, title, model_kind, created_at, updated_at) SELECT id, title, model_kind, created_at, updated_at FROM sessions_v5',
+  'INSERT INTO messages (id, session_id, role, text, status, model_kind, model_id, reasoning_effort, input_tokens, output_tokens, total_tokens, created_at, updated_at, stream_owner, reasoning_summary) SELECT id, session_id, role, text, status, model_kind, model_id, reasoning_effort, input_tokens, output_tokens, total_tokens, created_at, updated_at, stream_owner, reasoning_summary FROM messages_v5',
+  'DROP TABLE messages_v5',
+  'DROP TABLE sessions_v5',
+  'CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_messages_session_created_at ON messages(session_id, created_at)'
 ];
 
 /**

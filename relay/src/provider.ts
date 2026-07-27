@@ -28,9 +28,15 @@ export async function* sseDataFrames(body: AsyncIterable<unknown>): AsyncGenerat
 
 export class ProviderEventDecoder {
   private phase: 'preparing' | 'reasoning' | 'searching' | 'generating' = 'preparing';
+  private sawOutputTextDone = false;
+  private sawDoneMarker = false;
+  private sawTextDelta = false;
 
   public decode(frame: string): RelayEventWithoutSequence[] {
-    if (frame === '[DONE]') return [];
+    if (frame === '[DONE]') {
+      this.sawDoneMarker = true;
+      return [];
+    }
     let value: unknown;
     try {
       value = JSON.parse(frame);
@@ -48,7 +54,18 @@ export class ProviderEventDecoder {
       }
       case 'response.output_text.delta': {
         const delta = stringField(value, 'delta', 8_000);
-        return delta === undefined ? [] : [...this.toPhase('generating'), { type: 'text_delta', delta }];
+        if (delta === undefined) return [];
+        this.sawTextDelta = true;
+        return [...this.toPhase('generating'), { type: 'text_delta', delta }];
+      }
+      case 'response.output_text.done': {
+        this.sawOutputTextDone = true;
+        // Some Responses-compatible providers supply the complete text only
+        // here. Do not duplicate a response already assembled from deltas.
+        const text = stringField(value, 'text', 8_000);
+        if (this.sawTextDelta || text === undefined) return [];
+        this.sawTextDelta = true;
+        return [...this.toPhase('generating'), { type: 'text_delta', delta: text }];
       }
       case 'response.web_search_call.in_progress':
         return [...this.toPhase('searching'), { type: 'tool_activity', kind: 'webSearch', status: 'started', displayText: 'Searching the web' }];
@@ -66,6 +83,17 @@ export class ProviderEventDecoder {
       default:
         return [];
     }
+  }
+
+  /**
+   * `response.completed` remains authoritative. A small Responses-compatible
+   * subset closes with an explicit output-text completion followed by `[DONE]`
+   * instead, which is also sufficient to prove a complete textual response.
+   */
+  public finish(): RelayEventWithoutSequence[] {
+    return this.sawDoneMarker && this.sawOutputTextDone
+      ? [{ type: 'terminal', status: 'completed' }]
+      : [];
   }
 
   private toPhase(next: 'preparing' | 'reasoning' | 'searching' | 'generating'): RelayEventWithoutSequence[] {

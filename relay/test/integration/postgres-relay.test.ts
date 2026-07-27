@@ -75,14 +75,44 @@ describePostgres('disposable PostgreSQL relay integration', () => {
     expect(rejected.statusCode).toBe(401);
   });
 
+  it('binds a created job to the authenticated relay session instead of a local conversation id', async () => {
+    const session = await sessions.register('job-session@example.test', registrationPassphrase);
+    await insertProfile(database, keyring, session.sessionId);
+    const created = await app.inject({
+      method: 'POST',
+      url: '/v1/jobs',
+      headers: { authorization: `Bearer ${session.accessToken}` },
+      payload: {
+        clientTurnId: 'local-turn-1', sessionId: 'local-conversation-1', profileKind: 'terra', history: [], input: 'hello', uploadIds: []
+      }
+    });
+    expect(created.statusCode).toBe(201);
+    const descriptor = JSON.parse(created.body) as { id: string };
+    const stored = await database.query<{ session_id: string; client_turn_id: string }>(
+      'SELECT session_id, client_turn_id FROM relay_jobs WHERE id = $1', [descriptor.id]
+    );
+    expect(stored.rows[0]).toEqual({ session_id: session.sessionId, client_turn_id: 'local-turn-1' });
+
+    await jobs.append(descriptor.id, { type: 'text_delta', delta: 'replay text' });
+    const replay = await app.inject({
+      method: 'GET',
+      url: '/v1/jobs/' + descriptor.id + '/events?afterSequence=0&once=1',
+      headers: { authorization: `Bearer ${session.accessToken}` }
+    });
+    expect(replay.statusCode).toBe(200);
+    expect(replay.headers['content-type']).toContain('text/plain');
+    expect(replay.headers['cache-control']).toBe('no-store');
+    expect(replay.body).toBe('id: 1\nevent: text_delta\ndata: {"seq":1,"type":"text_delta","delta":"replay text"}\n\n');
+  });
+
   it('keeps jobs idempotent, replays ordered cursors, recovers leases safely, and reaps ack/TTL delivery', async () => {
     const session = await sessions.register('jobs@example.test', registrationPassphrase);
     await insertProfile(database, keyring, session.sessionId);
     const owner = await awaitIdentity(session.accessToken, sessions);
-    const create = (clientTurnId: string, uploadIds: string[] = []) => jobs.create(owner.userId, {
-      clientTurnId, sessionId: session.sessionId, profileKind: 'terra', history: [], input: 'hello\nworld', uploadIds
+    const create = (clientTurnId: string, uploadIds: string[] = []) => jobs.create(owner.userId, owner.sessionId, {
+      clientTurnId, profileKind: 'terra', history: [], input: 'hello\nworld', uploadIds
     });
-    const firstTurn = randomUUID();
+    const firstTurn = 'test-turn-1';
     const first = await create(firstTurn);
     const duplicate = await create(firstTurn);
     expect(duplicate.id).toBe(first.id);

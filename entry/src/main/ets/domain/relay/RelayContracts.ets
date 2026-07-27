@@ -43,6 +43,16 @@ export interface RelaySession {
   sessionId: string;
 }
 
+/** A relay boundary may expose only this already-sanitized application error. */
+export class RelayOperationFailure extends Error {
+  readonly error: AppError;
+
+  constructor(error: AppError) {
+    super(error.message);
+    this.error = error;
+  }
+}
+
 export interface RelayAuthenticationState {
   signedIn: boolean;
   sessionId?: string;
@@ -65,7 +75,6 @@ export interface RelayHistoryTurn {
 
 export interface RelayJobCreateInput {
   clientTurnId: string;
-  sessionId: string;
   profileKind: ModelKind;
   history: Array<RelayHistoryTurn>;
   input: string;

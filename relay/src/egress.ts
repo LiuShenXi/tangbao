@@ -81,10 +81,21 @@ export class UpstreamEgress {
     return upstream;
   }
 
-  private async request(target: VettedOrigin, url: URL, apiKey: string, body?: string, signal?: AbortSignal, idempotencyKey?: string): Promise<EgressResponse> {
+  protected async request(target: VettedOrigin, url: URL, apiKey: string, body?: string, signal?: AbortSignal, idempotencyKey?: string): Promise<EgressResponse> {
     const dispatcher = new Agent({
       connect: {
-        lookup: (_hostname, _options, callback) => callback(null, target.address.address, target.address.family)
+        // Undici asks Node's connector for every address (`all: true`). In that
+        // mode dns.lookup expects an address record array, not the normal
+        // address/family callback pair. Preserve the vetted-address pin in
+        // both lookup forms so a profile test cannot silently fall back to a
+        // fresh DNS resolution.
+        lookup: (_hostname, options, callback) => {
+          if (options.all === true) {
+            callback(null, [target.address]);
+            return;
+          }
+          callback(null, target.address.address, target.address.family);
+        }
       },
       headersTimeout: 60_000,
       bodyTimeout: 35 * 60_000,

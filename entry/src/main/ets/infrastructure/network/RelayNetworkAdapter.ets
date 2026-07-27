@@ -1,4 +1,5 @@
 import { http } from '@kit.NetworkKit';
+import { util } from '@kit.ArkTS';
 import { appError, AppError } from '../../domain/common/AppError';
 import {
   RefreshCredentialVaultPort,
@@ -9,9 +10,11 @@ import {
 } from '../../domain/ports/ChatPorts';
 import {
   RelayAuthenticationState,
+  RelayEvent,
   RelayEventObserver,
   RelayJobCreateInput,
   RelayJobDescriptor,
+  RelayOperationFailure,
   RelayProfile,
   RelayProfileValidationResult,
   RelayProfileUpsert,
@@ -25,6 +28,8 @@ import { RelayClientConfigurationPort } from './RelayClientConfiguration';
 import { RelayEventDecoder } from './RelayEventDecoder';
 
 const RELAY_TIMEOUT_MS = 30_000;
+const RELAY_POLL_INTERVAL_MS = 750;
+const RELAY_ACCESS_REFRESH_MARGIN_MS = 30_000;
 
 export interface RelayHttpResponse {
   statusCode: number;
@@ -33,13 +38,6 @@ export interface RelayHttpResponse {
 
 export interface RelayHttpGateway {
   request(method: 'GET' | 'POST' | 'PUT' | 'DELETE', url: string, authorization: string | undefined, body?: string | ArrayBuffer, contentType?: string, caPem?: string): Promise<RelayHttpResponse>;
-  stream(url: string, authorization: string, listener: RelayStreamListener, caPem?: string): RelaySubscription;
-}
-
-export interface RelayStreamListener {
-  onChunk(chunk: ArrayBuffer): void;
-  onEnd(): void;
-  onFailure(error: Object): void;
 }
 
 interface RelayProfileUpdateBody {
@@ -53,27 +51,6 @@ interface RelayProfileUpdateBody {
 interface RelaySseFrame {
   data: string;
   done: boolean;
-}
-
-class NetworkRelaySubscription implements RelaySubscription {
-  private readonly request: http.HttpRequest;
-  private readonly state: RelayStreamState;
-
-  constructor(request: http.HttpRequest, state: RelayStreamState) {
-    this.request = request;
-    this.state = state;
-  }
-
-  close(): void {
-    if (!this.state.closed) {
-      this.state.closed = true;
-      this.request.destroy();
-    }
-  }
-}
-
-interface RelayStreamState {
-  closed: boolean;
 }
 
 /** Native adapter; response text remains inside the normalizing decoder boundary. */
@@ -100,81 +77,101 @@ export class NetworkKitRelayGateway implements RelayHttpGateway {
         options.caData = caPem;
       }
       const response = await request.request(url, options);
-      return { statusCode: response.responseCode, body: typeof response.result === 'string' ? response.result : '' };
+      return { statusCode: response.responseCode, body: responseText(response.result) };
     } finally {
       request.destroy();
     }
   }
 
-  stream(url: string, authorization: string, listener: RelayStreamListener, caPem?: string): RelaySubscription {
-    const request = http.createHttp();
-    const state: RelayStreamState = { closed: false };
-    request.on('dataReceive', (chunk: ArrayBuffer): void => {
-      if (!state.closed) {
-        listener.onChunk(chunk);
-      }
-    });
-    request.on('dataEnd', (): void => {
-      if (!state.closed) {
-        listener.onEnd();
-      }
-    });
-    const options: http.HttpRequestOptions = {
-      method: http.RequestMethod.GET,
-      usingCache: false,
-      connectTimeout: RELAY_TIMEOUT_MS,
-      readTimeout: RELAY_TIMEOUT_MS,
-      header: { 'Accept': 'text/event-stream', 'Authorization': authorization }
-    };
-    if (caPem !== undefined) {
-      options.caData = caPem;
-    }
-    void request.requestInStream(url, options).catch((error: Object): void => {
-      if (!state.closed) {
-        listener.onFailure(error);
-      }
-    });
-    return new NetworkRelaySubscription(request, state);
+}
+
+/** NetworkKit returns an ArrayBuffer for some SSE media types even on request(). */
+function responseText(result: string | Object): string {
+  if (typeof result === 'string') {
+    return result;
   }
+  if (result instanceof ArrayBuffer) {
+    return util.TextDecoder.create('utf-8', { fatal: false, ignoreBOM: true }).decodeToString(new Uint8Array(result), { stream: false });
+  }
+  return '';
 }
 
 /** Stable safe failure used when a relay transport cannot return an accepted contract. */
-export class RelayClientFailure extends Error {
-  readonly error: AppError;
-
+export class RelayClientFailure extends RelayOperationFailure {
   constructor(error: AppError) {
-    super(error.message);
-    this.error = error;
+    super(error);
   }
 }
 
-class RelaySseListener implements RelayStreamListener {
+interface RelayReplayProgress {
+  lastSequence: number;
+  terminal: boolean;
+}
+
+interface RelaySubscriptionAuthorization {
+  value: string;
+  expiresAt: number;
+}
+
+/** A closeable, serialized finite replay loop for API-24 GET delivery. */
+class RelayPollingSubscription implements RelaySubscription {
   private readonly adapter: RelayNetworkAdapter;
-  private readonly decoder: Utf8SseDecoder;
+  private readonly jobId: string;
+  private authorization: RelaySubscriptionAuthorization | undefined;
   private readonly observer: RelayEventObserver;
-  private connected: boolean = false;
+  private cursor: number;
+  private closed: boolean = false;
+  private timerId: number | undefined = undefined;
 
-  constructor(adapter: RelayNetworkAdapter, decoder: Utf8SseDecoder, observer: RelayEventObserver) {
+  constructor(adapter: RelayNetworkAdapter, jobId: string, authorization: RelaySubscriptionAuthorization, afterSequence: number, observer: RelayEventObserver) {
     this.adapter = adapter;
-    this.decoder = decoder;
+    this.jobId = jobId;
+    this.authorization = authorization;
+    this.cursor = afterSequence;
     this.observer = observer;
+    this.observer.onConnectionState('recovering');
+    void this.poll();
   }
 
-  onChunk(chunk: ArrayBuffer): void {
-    if (!this.connected) {
-      this.connected = true;
-      this.observer.onConnectionState('connected');
+  close(): void {
+    this.closed = true;
+    // An access token is held only for this in-flight replay subscription.
+    this.authorization = undefined;
+    if (this.timerId !== undefined) {
+      clearTimeout(this.timerId);
+      this.timerId = undefined;
     }
-    this.adapter.publishFrames(this.decoder.push(chunk), this.observer);
   }
 
-  onEnd(): void {
-    this.adapter.publishFrames(this.decoder.finish(), this.observer);
-    this.observer.onConnectionState('offline');
-  }
-
-  onFailure(_error: Object): void {
-    this.observer.onConnectionState('offline');
+  private async poll(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    try {
+      if (this.authorization === undefined || this.authorization.expiresAt <= Date.now() + RELAY_ACCESS_REFRESH_MARGIN_MS) {
+        this.authorization = await this.adapter.replayAuthorization();
+      }
+      const progress = await this.adapter.replayOnce(this.jobId, this.authorization.value, this.cursor, this.observer);
+      if (this.closed) {
+        return;
+      }
+      this.cursor = progress.lastSequence;
+      if (progress.terminal) {
+        this.closed = true;
+        return;
+      }
+      this.observer.onConnectionState('connected');
+    } catch (_) {
+      if (!this.closed) {
+        this.observer.onConnectionState('offline');
+      }
+    }
+    if (!this.closed) {
+      this.timerId = setTimeout((): void => {
+        this.timerId = undefined;
+        void this.poll();
+      }, RELAY_POLL_INTERVAL_MS);
+    }
   }
 }
 
@@ -310,11 +307,8 @@ export class RelayNetworkAdapter implements RelayChatPort, RelayAuthenticationPo
   }
 
   async replay(jobId: string, afterSequence: number, observer: RelayEventObserver): Promise<RelaySubscription> {
-    const authorization = await this.authorization();
-    const decoder = new Utf8SseDecoder();
-    const url = this.url('/v1/jobs/' + encodeURIComponent(jobId) + '/events?afterSequence=' + afterSequence.toString());
-    observer.onConnectionState('recovering');
-    return this.gateway.stream(url, authorization, new RelaySseListener(this, decoder, observer), this.configuration.relayCaPem());
+    const authorization = await this.replayAuthorization();
+    return new RelayPollingSubscription(this, jobId, authorization, afterSequence, observer);
   }
 
   async acknowledge(jobId: string, lastSequence: number): Promise<void> {
@@ -355,6 +349,12 @@ export class RelayNetworkAdapter implements RelayChatPort, RelayAuthenticationPo
   }
 
   private async authorization(): Promise<string> {
+    const authorization = await this.replayAuthorization();
+    return authorization.value;
+  }
+
+  /** A polling subscription refreshes only near expiry, never once per batch. */
+  async replayAuthorization(): Promise<RelaySubscriptionAuthorization> {
     const refreshToken = await this.vault.load();
     if (refreshToken === undefined) {
       throw new RelayClientFailure(appError('authentication', 'Please sign in to continue.', false, 'session_missing'));
@@ -364,7 +364,7 @@ export class RelayNetworkAdapter implements RelayChatPort, RelayAuthenticationPo
     }
     try {
       const session = await this.refreshSession(refreshToken);
-      return 'Bearer ' + session.accessToken;
+      return { value: 'Bearer ' + session.accessToken, expiresAt: session.accessTokenExpiresAt };
     } catch (error) {
       if (isAuthenticationFailure(error)) {
         await this.clearSession();
@@ -396,7 +396,21 @@ export class RelayNetworkAdapter implements RelayChatPort, RelayAuthenticationPo
     return session;
   }
 
-  publishFrames(frames: Array<RelaySseFrame>, observer: RelayEventObserver): void {
+  async replayOnce(jobId: string, authorization: string, afterSequence: number, observer: RelayEventObserver): Promise<RelayReplayProgress> {
+    const url = this.url('/v1/jobs/' + encodeURIComponent(jobId) + '/events?afterSequence=' + afterSequence.toString() + '&once=1');
+    const response = await this.gateway.request('GET', url, authorization, undefined, undefined, this.configuration.relayCaPem());
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw new RelayClientFailure(errorForStatus(response.statusCode));
+    }
+    const decoder = new Utf8SseDecoder();
+    const first = this.publishFrames(decoder.pushText(response.body), observer, afterSequence);
+    const final = this.publishFrames(decoder.finish(), observer, first.lastSequence);
+    return final;
+  }
+
+  private publishFrames(frames: Array<RelaySseFrame>, observer: RelayEventObserver, cursor: number): RelayReplayProgress {
+    let lastSequence = cursor;
+    let terminal = false;
     for (let index = 0; index < frames.length; index += 1) {
       if (frames[index].done) {
         continue;
@@ -406,8 +420,13 @@ export class RelayNetworkAdapter implements RelayChatPort, RelayAuthenticationPo
       const event = this.decoder.decodeEvent(frames[index].data, 'relay-message');
       if (event !== undefined) {
         observer.onEvent(event);
+        if (event.seq > lastSequence) {
+          lastSequence = event.seq;
+        }
+        terminal = terminal || event.type === 'terminal';
       }
     }
+    return { lastSequence: lastSequence, terminal: terminal };
   }
 
   private url(path: string): string {

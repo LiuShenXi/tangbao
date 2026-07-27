@@ -174,12 +174,15 @@ export function shouldAnimateLiveStatus(reducedMotion: boolean): boolean {
 }
 
 export type AccountAuthMode = 'register' | 'login';
-export type AccountAuthFailureCode = 'invalid_draft' | 'service_unavailable' | 'save_failed';
+export type AccountAuthFailureCode = 'invalid_draft' | 'invalid_credentials' | 'service_unavailable' | 'save_failed';
 
 /** Account failures are reduced to fixed local copy before reaching ArkUI. */
 export function accountAuthMessage(mode: AccountAuthMode, code: AccountAuthFailureCode): string {
   if (code === 'invalid_draft') {
     return mode === 'register' ? '请输入有效邮箱和至少 12 位密码。' : '请输入有效邮箱和密码。';
+  }
+  if (code === 'invalid_credentials') {
+    return '邮箱或密码不正确；还没有账户请先注册。';
   }
   if (code === 'service_unavailable') {
     return '账户服务正在准备，请稍后重试。';

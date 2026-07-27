@@ -48,6 +48,7 @@ restartAssistant(id: string, input?: ChatSelectionInput): Promise<boolean>
 - `AttachmentDraftService` owns one unsent session draft. `finalize(userMessageId)` transfers the same normalized files to the local turn; if `createStreamingTurn` rejects, `restore(finalized)` returns the files to the composer. Current draft images alone are encoded into the request; historic images are never resent.
 - `ChatViewState.messageAttachments` is the durable display projection for sent user images. A successful send publishes finalized metadata with the new rows; `openSession()` reloads attachments for every persisted user message before publishing. Clearing the composer draft must never remove the sent-message projection.
 - Search availability is a process-local model capability. For a typed `searchUnsupported` error only, retry once without the tool, clear current sources, mark that model unavailable for the session, and show a typed fallback notice. Authentication, rate limit, and generic invalid requests do not take this path.
+- A non-retryable `RelayOperationFailure` while creating a job finalizes the already-persisted assistant placeholder as `failed`; it must not be relabeled as `offline` or left in `preparing`. Only a retryable transport/replay failure keeps the stable client turn id active for lifecycle recovery.
 - Live and reopened citation state is typed `SearchSource` records. Persisted/reloaded sources are projected by message id and normalized again before presentation.
 - `ChatMessageDataSource` keeps `message.id` as domain identity but uses a render key that also includes status, update time, and text length. API-24 `LazyForEach` does not reliably rebind the changed message object when that key stays unchanged, so the updated last row still needs a new presentation key. While streaming, that rebuilt row must use lightweight native `Text`; creating `CJMarkdown` per delta causes visible flicker and repeated full-row measurement. `CJMarkdown` is created once after terminal status for the final parse.
 - The transcript list is top-anchored. Do not combine `stackFromEnd`, `maintainVisibleContentPosition`, and repeated `scrollEdge(Edge.Bottom)` calls for `last`-row changes: those mechanisms compete while the active row grows and move the whole conversation by hundreds of pixels. Auto-scroll is limited to an explicit user send or an appended message row; text deltas grow in place, and the streaming-to-terminal renderer swap never triggers auto-scroll.
@@ -65,6 +66,7 @@ restartAssistant(id: string, input?: ChatSelectionInput): Promise<boolean>
 | reopen image session | repository attachments reload by user message id | thumbnail and answer remain visible without a network request |
 | explicit tool incompatibility | exactly one tool-free retry | source list clears; fallback notice visible |
 | authentication/generic invalid request | terminal failed with `retryable: false` | actionable copy; no retry button and direct restart returns `false` |
+| relay create returns a non-retryable 4xx | terminal failed after local placeholder creation | do not show a perpetual preparing/offline indicator or resubmit on foreground |
 | completion while final RDB transaction is delayed | active run remains gated | no stale reload/next send; publish idle only after finalization |
 | final RDB transaction throws | recover flushed row as interrupted | keep answer visible, show local-save failure, and reopen/retry from durable text |
 | assistant text/status changes under the same message id | last-row `onDataChange` plus a new render key | rebuild only the lightweight streaming row; keep its top position fixed and defer native Markdown until terminal status |
@@ -80,6 +82,7 @@ restartAssistant(id: string, input?: ChatSelectionInput): Promise<boolean>
 ### 6. Tests Required
 
 - `ChatOrchestratorContractCases.ets` must cover start, every model/effort snapshot, coalesced publish/checkpoint, stop, typed retryability, regenerate, double-send rejection, delayed-terminal-persistence gating, failed-terminal-persistence recovery, interruption/late events, and idle session management.
+- Its relay cases must distinguish a retryable create-response loss (retain the idempotency key for cold recovery) from a typed non-retryable create rejection (finalize the placeholder as failed).
 - `ChatUiContractCases.ets` must prove message identity remains stable while an updated final row receives a different render key, streaming selects plain text, final status selects Markdown, and `last`-row updates do not request auto-scroll. API-24 emulator acceptance must additionally confirm real assistant text grows before completion without moving the answer's first-line Y position.
 - For media, cover current-draft-only image encoding, a four-image request, retry without file duplication, and draft restore after local persistence failure.
 - For sent-image presentation, assert the immediate snapshot contains the finalized attachment and a reopened session reloads the same message-id projection. Device acceptance must use the real PhotoViewPicker, then send and reopen the session to confirm the thumbnail remains.
@@ -124,6 +127,7 @@ interface SettingsCommitInput {
 
 - `AppStorage` is restricted to namespaced process-wide bootstrap/system display values such as `tangbao.bootstrap.phase`, `tangbao.system.isDark`, and `tangbao.system.fontScale`. Do not place secret, masked secret, key length, request header, message body, or provider error there.
 - Onboarding/Settings `terraKey` and `solKey` remain local password-field `@State`; `SafeConfigurationSnapshot` returns booleans only. Empty Settings key means retain current secure credential, not delete it.
+- A login-time `RelayOperationFailure(authentication)` maps to `ConfigurationFailure('invalid_credentials')`; the page uses one fixed message for both an absent account and a wrong password, while other login failures remain generic. It must never infer account state from a relay response body.
 - Register `registerSensitiveDraftClearer` on appear, clear drafts/unregister on disappear, and invoke all clearers from `EntryAbility` destruction. A normal `onBackground` transition must preserve page-local drafts so the user can copy a second credential from another app. Do not persist the drafts or move them into a global string to survive navigation.
 - Connection test success is keyed by model and integer revision. Changing shared Base URL invalidates both; changing a model id/key invalidates only that model. Ignore a result whose captured revision is stale.
 - Save a changed connection only after the matching current revision was tested. Usage is a read-only local completed-response summary; it contains no provider price estimate or key data.
@@ -135,6 +139,7 @@ interface SettingsCommitInput {
 | --- | --- |
 | default URL merely displayed on first launch | not treated as configured at boot |
 | missing model key during onboarding | `invalid_draft`; preserve local form for correction |
+| login with an absent account or wrong password | `invalid_credentials`; show one fixed registration-or-retry message without account enumeration |
 | temporary app background during credential entry | preserve both page-local drafts and their current test revisions; write nothing to Preferences, RDB, AppStorage, or logs |
 | configuration page disappears or process is destroyed | clear both credential drafts and invalidate their test revisions |
 | stale test result | ignore it; never overwrite newer field revision |
@@ -153,7 +158,7 @@ interface SettingsCommitInput {
 
 ### 6. Tests Required
 
-- Extend `ConfigurationContractCases.ets` for revision invalidation, stale-result rejection, save gate, empty-key retain semantics, clear-chats versus reset-all, and snapshot secrecy.
+- Extend `ConfigurationContractCases.ets` for revision invalidation, stale-result rejection, save gate, empty-key retain semantics, typed login failure mapping, clear-chats versus reset-all, and snapshot secrecy.
 - Device-smoke the onboarding and Settings lifecycle: background/resume preserves unsaved fields, while leaving the page or destroying the process clears them.
 - Run the isolated Asset Store/Preferences smoke suite on an API-24 emulator; it must use temporary aliases/sentinels only and remove them in `finally`.
 - Manually verify onboarding interruption/resume, wrong key, bad endpoint, timeout, one-key-only state, and screenshot/log absence of secrets.

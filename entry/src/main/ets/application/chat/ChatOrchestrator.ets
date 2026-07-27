@@ -12,7 +12,7 @@ import {
   RelayChatPort,
   RequestImageData
 } from '../../domain/ports/ChatPorts';
-import { RelayEvent, RelayEventObserver, RelayHistoryTurn, RelayJobBinding, RelaySubmissionCandidate, RelaySubscription } from '../../domain/relay/RelayContracts';
+import { RelayEvent, RelayEventObserver, RelayHistoryTurn, RelayJobBinding, RelayOperationFailure, RelaySubmissionCandidate, RelaySubscription } from '../../domain/relay/RelayContracts';
 import { initialRequestState, RequestAction, RequestState } from '../../domain/request/RequestState';
 import { DraftCheckpointController } from '../../infrastructure/persistence/DraftCheckpointController';
 import { PersistenceFailure } from '../../infrastructure/persistence/PersistenceContracts';
@@ -660,7 +660,6 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       }
       const job = await this.relay.createJob({
         clientTurnId: candidate.binding.clientTurnId,
-        sessionId: candidate.session.id,
         profileKind: candidate.profileKind,
         history: relayHistory(candidate.history),
         input: candidate.user.text,
@@ -711,7 +710,6 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       await this.repository.setRelayUploadIds(run.assistant.id, run.clientTurnId, uploadIds);
       const job = await this.relay.createJob({
         clientTurnId: run.clientTurnId,
-        sessionId: run.session.id,
         profileKind: run.selection.profile.kind,
         history: relayHistory(run.history),
         input: run.user.text,
@@ -724,9 +722,12 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         subscription.close();
       }
     } catch (error) {
-      // A create/replay failure never discards the persisted idempotency key or
-      // converts the relay-bound placeholder to interrupted. Recovery retries
-      // the same clientTurnId after foreground/network restoration.
+      if (error instanceof RelayOperationFailure && !error.error.retryable) {
+        await this.finishRun(run, 'failed', error.error, false);
+        return;
+      }
+      // A recoverable create/replay failure never discards the persisted
+      // idempotency key. Foreground/network restoration retries the same turn.
       this.acceptRelayConnectionState(run, 'offline');
     }
   }
@@ -777,8 +778,15 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         await this.acknowledgeTerminalBinding(run.binding);
       }
     }).catch((): void => {
-      // The following event remains eligible. Terminal paths use sanitized
-      // persistence state rather than surfacing adapter exception strings.
+      // Do not mark a relay-owned answer terminal when the local write is
+      // temporarily unavailable. Its durable cursor is unchanged, so a later
+      // foreground/network recovery can replay the same event without losing
+      // text or acknowledging server-side delivery early.
+      if (run.subscription !== undefined) {
+        run.subscription.close();
+        run.subscription = undefined;
+      }
+      this.acceptRelayConnectionState(run, 'offline');
     });
   }
 

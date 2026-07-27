@@ -19,17 +19,17 @@ describe('relay public contract bounds', () => {
 
   it('requires one stable client turn id and limits replayable request content', () => {
     expect(createJobInputSchema.safeParse({
-      clientTurnId: 'ca9548bc-b0a2-4f1e-bcc1-181a52a5b4ce', sessionId: 'ca9548bc-b0a2-4f1e-bcc1-181a52a5b4cf',
+      clientTurnId: 'mn9shpv8-1',
       profileKind: 'terra', history: [], input: 'hello', uploadIds: []
     }).success).toBe(true);
     const multiline = createJobInputSchema.parse({
-      clientTurnId: 'ca9548bc-b0a2-4f1e-bcc1-181a52a5b4ce', sessionId: 'ca9548bc-b0a2-4f1e-bcc1-181a52a5b4cf',
+      clientTurnId: 'mn9shpv8-1',
       profileKind: 'terra', history: [{ role: 'assistant', text: ' prior\n```ts\ncode\n``` ' }], input: ' leading\nnext\t '
     });
     expect(multiline.history[0]?.text).toBe(' prior\n```ts\ncode\n``` ');
     expect(multiline.input).toBe(' leading\nnext\t ');
     expect(createJobInputSchema.safeParse({
-      clientTurnId: 'not-a-uuid', sessionId: 'ca9548bc-b0a2-4f1e-bcc1-181a52a5b4cf', profileKind: 'terra', history: [], input: 'hello'
+      clientTurnId: 'not a stable id', profileKind: 'terra', history: [], input: 'hello'
     }).success).toBe(false);
     expect(profileInputSchema.safeParse({
       baseUrl: 'https://provider.example/v1', modelId: 'model', displayName: 'Provider', effort: 'high', apiKey: 'value', apiKeyLength: 5

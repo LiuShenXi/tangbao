@@ -22,6 +22,15 @@ export class Utf8SseDecoder {
     return this.consume(text, false);
   }
 
+  /**
+   * `http.request()` has already decoded a complete textual response. Keep
+   * its SSE framing on this same boundary rather than giving a second caller
+   * its own line parser.
+   */
+  pushText(text: string): Array<SseFrame> {
+    return this.consume(text, false);
+  }
+
   finish(): Array<SseFrame> {
     const text = this.decoder.decodeToString(new Uint8Array(0), { stream: false });
     return this.consume(text, true);

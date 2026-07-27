@@ -81,9 +81,9 @@ export interface SettingsCommitInput {
 }
 
 export class ConfigurationFailure extends Error {
-  readonly code: 'not_tested' | 'save_failed' | 'invalid_draft' | 'service_unavailable';
+  readonly code: 'not_tested' | 'save_failed' | 'invalid_draft' | 'invalid_credentials' | 'service_unavailable';
 
-  constructor(code: 'not_tested' | 'save_failed' | 'invalid_draft' | 'service_unavailable') {
+  constructor(code: 'not_tested' | 'save_failed' | 'invalid_draft' | 'invalid_credentials' | 'service_unavailable') {
     super(messageForConfigurationFailure(code));
     this.code = code;
   }
@@ -104,12 +104,15 @@ export function safeProbeMessage(category: ConnectionFailureCategory): string {
   }
 }
 
-function messageForConfigurationFailure(code: 'not_tested' | 'save_failed' | 'invalid_draft' | 'service_unavailable'): string {
+function messageForConfigurationFailure(code: 'not_tested' | 'save_failed' | 'invalid_draft' | 'invalid_credentials' | 'service_unavailable'): string {
   if (code === 'not_tested') {
     return '\u8BF7\u5148\u6D4B\u8BD5\u5E76\u901A\u8FC7\u81F3\u5C11\u4E00\u4E2A\u5DF2\u586B\u5199\u6A21\u578B\u7684\u5F53\u524D\u8FDE\u63A5\u3002';
   }
   if (code === 'invalid_draft') {
     return '\u8BF7\u68C0\u67E5\u670D\u52A1\u5730\u5740\u3001\u6A21\u578B\u4FE1\u606F\u548C API \u5BC6\u94A5\u8F93\u5165\u3002';
+  }
+  if (code === 'invalid_credentials') {
+    return '\u90AE\u7BB1\u6216\u5BC6\u7801\u4E0D\u6B63\u786E\u3002';
   }
   if (code === 'service_unavailable') {
     return '\u914D\u7F6E\u670D\u52A1\u5C1A\u672A\u51C6\u5907\u597D\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002';

@@ -21,6 +21,12 @@ const NUMERIC_COLUMNS: Array<string> = [
   'input_tokens',
   'output_tokens',
   'total_tokens',
+  // Relay-job cursors and revisions are SQLite INTEGER values. Reading them
+  // through getString() throws on API-24's RDB bridge and used to abort the
+  // first replay event before the cursor or UI could advance.
+  'profile_revision',
+  'last_applied_seq',
+  'acknowledged_at',
   'attempt_count',
   'next_attempt_at',
   // SQLite aliases aggregate expressions by the user-selected name. Keep the

@@ -14,6 +14,10 @@ ACTION=''
 STUDIO_OVERRIDE=''
 TARGET=''
 HAP_PATH=''
+RELAY_INGRESS=''
+RELAY_CA_PEM_PATH=''
+readonly RELAY_BUILD_CONFIGURATION="${PROJECT_ROOT}/entry/src/main/ets/generated/RelayBuildConfiguration.ets"
+readonly RELAY_INGRESS_PATTERN='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/([A-Za-z0-9/._~!$&()*+,;=:@-]|%[0-9A-Fa-f]{2})*)?$'
 
 usage() {
   cat <<'EOF'
@@ -36,17 +40,23 @@ Options:
                             /Applications and ~/Applications.
   -t, --target TARGET       Required HDC target ID for install or start.
   -p, --hap PATH            Exact .hap file to install (required by install).
+      --relay-ingress URL   HTTPS relay ingress injected for this build only.
+      --relay-ca-pem PATH   One local debug CA PEM (requires --relay-ingress).
   -h, --help                Show this help without requiring DevEco Studio.
 
 Examples:
   ./scripts/build-macos.sh --deveco-studio '/Applications/DevEco-Studio.app' all
+  ./scripts/build-macos.sh --relay-ingress 'https://relay.example.test' assembleApp
+  ./scripts/build-macos.sh --relay-ingress 'https://relay.example.test' --relay-ca-pem /path/to/debug-ca.pem assembleApp
   ./scripts/build-macos.sh device-status
   ./scripts/build-macos.sh --target '<target>' --hap '<signed-debug.hap>' install
   ./scripts/build-macos.sh --target '<target>' start
 
 The helper exports DEVECOSTUDIO_HOME, DEVECO_SDK_HOME, NODE_HOME, JAVA_HOME,
-and PATH only to itself and child processes. It never writes signing
-configuration or secrets, and it never chooses a HAP automatically.
+and PATH only to itself and child processes. A relay ingress and optional
+debug CA are injected into an ignored generated file only while the selected
+build runs, then reset to the unconfigured default. The helper never writes
+signing configuration or chooses a HAP automatically.
 EOF
 }
 
@@ -95,6 +105,26 @@ while [[ $# -gt 0 ]]; do
     --hap=*)
       HAP_PATH="${1#*=}"
       require_value '--hap' "$HAP_PATH"
+      shift
+      ;;
+    --relay-ingress)
+      require_value "$1" "${2:-}"
+      RELAY_INGRESS="$2"
+      shift 2
+      ;;
+    --relay-ingress=*)
+      RELAY_INGRESS="${1#*=}"
+      require_value '--relay-ingress' "$RELAY_INGRESS"
+      shift
+      ;;
+    --relay-ca-pem)
+      require_value "$1" "${2:-}"
+      RELAY_CA_PEM_PATH="$2"
+      shift 2
+      ;;
+    --relay-ca-pem=*)
+      RELAY_CA_PEM_PATH="${1#*=}"
+      require_value '--relay-ca-pem' "$RELAY_CA_PEM_PATH"
       shift
       ;;
     --)
@@ -265,7 +295,113 @@ run_hdc() {
   [[ "$hdc_output" != *'[Fail]'* ]] || fail 'HDC reported a device-side failure.'
 }
 
+trim_whitespace() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "$value"
+}
+
+normalize_relay_ingress() {
+  local value="$1"
+  local normalized port
+
+  normalized="$(trim_whitespace "$value")"
+  [[ -n "$normalized" ]] || return 0
+  [[ "$normalized" =~ $RELAY_INGRESS_PATTERN ]] || fail 'Relay ingress must be an HTTPS origin/path without credentials, query, or fragment.'
+
+  if [[ "$normalized" =~ ^https://[A-Za-z0-9.-]+:([0-9]{1,5})(/|$) ]]; then
+    port="${BASH_REMATCH[1]}"
+    if (( 10#$port < 1 || 10#$port > 65535 )); then
+      fail 'Relay ingress port must be between 1 and 65535.'
+    fi
+  fi
+
+  printf '%s' "${normalized%/}"
+}
+
+validated_relay_ca_pem() {
+  local value="$1"
+  local ingress="$2"
+  local pem_directory pem_path pem pem_bytes
+  local pem_pattern=$'^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=\r\n]+)-----END CERTIFICATE-----\r?\n?$'
+
+  [[ -n "$value" ]] || return 0
+  [[ -n "$ingress" ]] || fail 'Relay CA PEM may be supplied only together with an HTTPS relay ingress.'
+
+  if ! pem_directory="$(CDPATH= cd -- "$(dirname -- "$value")" 2>/dev/null && pwd -P)"; then
+    fail 'Relay CA PEM must identify a readable local PEM file.'
+  fi
+  pem_path="${pem_directory}/$(basename -- "$value")"
+  [[ -f "$pem_path" && -r "$pem_path" ]] || fail 'Relay CA PEM must identify a readable local PEM file.'
+
+  pem_bytes="$(LC_ALL=C wc -c < "$pem_path")"
+  pem_bytes="${pem_bytes//[[:space:]]/}"
+  (( pem_bytes <= 8000 )) || fail 'Relay CA PEM exceeds the NetworkKit caData limit.'
+
+  pem="$(<"$pem_path")"
+  [[ "$pem" =~ $pem_pattern ]] || fail 'Relay CA PEM must contain exactly one PEM certificate.'
+  printf '%s' "$pem"
+}
+
+write_relay_build_configuration() {
+  local ingress="$1"
+  local ca_pem="$2"
+  local directory temporary_file ingress_constructor ca_constructor escaped_ca
+
+  directory="$(dirname -- "$RELAY_BUILD_CONFIGURATION")"
+  mkdir -p "$directory"
+  temporary_file="$(mktemp "${directory}/.RelayBuildConfiguration.XXXXXX")"
+  ingress_constructor='undefined'
+  ca_constructor='undefined'
+
+  if [[ -n "$ingress" ]]; then
+    ingress_constructor="'${ingress}'"
+  fi
+  if [[ -n "$ca_pem" ]]; then
+    escaped_ca="${ca_pem//$'\r\n'/\\n}"
+    escaped_ca="${escaped_ca//$'\n'/\\n}"
+    ca_constructor="'${escaped_ca}'"
+  fi
+
+  if ! cat > "$temporary_file" <<EOF
+// Generated by scripts/build-macos.sh. This file is ignored and resets to the
+// unconfigured default after every build, so injected relay ingress and debug
+// CA data are not retained in source control or normal builds.
+import { RelayClientConfiguration, RelayClientConfigurationPort } from '../infrastructure/network/RelayClientConfiguration';
+
+export function relayBuildConfiguration(): RelayClientConfigurationPort {
+  return new RelayClientConfiguration(${ingress_constructor}, ${ca_constructor});
+}
+EOF
+  then
+    rm -f "$temporary_file"
+    fail 'Unable to write the generated relay build configuration.'
+  fi
+
+  mv -f "$temporary_file" "$RELAY_BUILD_CONFIGURATION"
+}
+
+reset_relay_build_configuration() {
+  write_relay_build_configuration '' ''
+}
+
+cleanup_relay_build_configuration() {
+  local status=$?
+  trap - EXIT
+  if ! reset_relay_build_configuration; then
+    printf 'ERROR: Unable to reset the generated relay build configuration.\n' >&2
+    [[ "$status" -ne 0 ]] || status=1
+  fi
+  exit "$status"
+}
+
 cd "$PROJECT_ROOT"
+
+NORMALIZED_RELAY_INGRESS="$(normalize_relay_ingress "$RELAY_INGRESS")"
+RELAY_CA_PEM="$(validated_relay_ca_pem "$RELAY_CA_PEM_PATH" "$NORMALIZED_RELAY_INGRESS")"
+trap cleanup_relay_build_configuration EXIT
+write_relay_build_configuration "$NORMALIZED_RELAY_INGRESS" "$RELAY_CA_PEM"
 
 case "$ACTION" in
   tasks)
