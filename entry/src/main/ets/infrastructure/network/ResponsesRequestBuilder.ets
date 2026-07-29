@@ -9,7 +9,9 @@ export const RESPONSES_TOOL_INCLUDE: string = 'web_search_call.action.sources';
 
 /** Kept outside user content so it cannot be confused with a saved message. */
 export const DEFAULT_ASSISTANT_INSTRUCTIONS: string =
-  '请默认使用简体中文，语气亲切自然。先直接回答，再补充必要说明；不确定时明确说明。使用联网信息时附上来源。';
+  '请默认使用简体中文，语气亲切自然。先直接回答，再补充必要说明；不确定时明确说明。使用联网信息时附上来源。' +
+  '如需在回答中展示图片，只能使用标准 Markdown 图片语法 ![简短说明](https://直接图片资源)。该 URL 必须是可直接加载 image/* 的 HTTPS 图片资源。' +
+  '不得把新闻、网页、社交帖子、搜索结果页或登录页作为图片 URL；这些内容必须使用普通 Markdown 链接。';
 
 /** Image encoding is supplied by the future media adapter immediately before sending. */
 export interface ResponsesImageDataUrl {

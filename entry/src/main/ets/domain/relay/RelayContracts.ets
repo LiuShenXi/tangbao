@@ -105,7 +105,8 @@ export interface RelayEvent {
 }
 
 export interface RelayEventObserver {
-  onEvent(event: RelayEvent): void;
+  /** Resolves only after the normalized event is durably applied locally. */
+  onEvent(event: RelayEvent): Promise<void>;
   onConnectionState(state: 'connected' | 'recovering' | 'offline'): void;
 }
 
@@ -121,6 +122,8 @@ export interface RelayJobBinding {
   profileRevision: number;
   lastAppliedSequence: number;
   state: RelayJobState | 'submitting';
+  /** Durable local intent: do not submit/replay this turn as active after Stop. */
+  cancelRequested: boolean;
 }
 
 /**

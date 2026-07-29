@@ -162,6 +162,10 @@ export class RelationalChatRepository implements ChatRepositoryPort, AssistantDr
     return await this.listRelated('search_sources', messageIds, mapSearchSourceRow);
   }
 
+  async listToolActivities(messageIds: Array<string>): Promise<Array<ToolActivity>> {
+    return await this.listRelated('tool_activities', messageIds, mapToolActivityRow);
+  }
+
   async saveAttachments(attachments: Array<Attachment>): Promise<void> {
     await this.database.transaction(async (): Promise<void> => {
       for (let index = 0; index < attachments.length; index += 1) {
@@ -317,7 +321,7 @@ export class RelationalChatRepository implements ChatRepositoryPort, AssistantDr
     }
     return await this.database.transaction(async (): Promise<RelayJobBinding> => {
       const rows = await this.database.query(
-        "SELECT client_turn_id, last_applied_seq FROM relay_jobs WHERE assistant_message_id = ? AND state = 'submitting' AND relay_job_id IS NULL",
+        "SELECT client_turn_id, last_applied_seq, cancel_requested FROM relay_jobs WHERE assistant_message_id = ? AND state = 'submitting' AND relay_job_id IS NULL",
         [assistantMessageId]
       );
       if (rows.length !== 1 || rows[0].get('client_turn_id') !== clientTurnId) {
@@ -334,7 +338,8 @@ export class RelationalChatRepository implements ChatRepositoryPort, AssistantDr
         relayJobId: job.id,
         profileRevision: job.profileRevision,
         lastAppliedSequence: 0,
-        state: job.state
+        state: job.state,
+        cancelRequested: rows[0].get('cancel_requested') === 1
       };
     });
   }
@@ -352,9 +357,46 @@ export class RelationalChatRepository implements ChatRepositoryPort, AssistantDr
     });
   }
 
+  async requestRelayCancellation(assistantMessageId: string, clientTurnId: string, requestedAt: number): Promise<RelayJobBinding> {
+    if (!isOpaqueId(assistantMessageId) || !isOpaqueId(clientTurnId) || !Number.isInteger(requestedAt) || requestedAt <= 0) {
+      throw new PersistenceFailure('invalid_row');
+    }
+    return await this.database.transaction(async (): Promise<RelayJobBinding> => {
+      const rows = await this.database.query(
+        'SELECT assistant_message_id, client_turn_id, relay_job_id, profile_revision, state, last_applied_seq, cancel_requested FROM relay_jobs WHERE assistant_message_id = ?',
+        [assistantMessageId]
+      );
+      if (rows.length !== 1) {
+        throw new PersistenceFailure('invalid_row');
+      }
+      const current = mapRelayJobBindingRow(rows[0]);
+      if (current.clientTurnId !== clientTurnId) {
+        throw new PersistenceFailure('invalid_row');
+      }
+      if (current.state === 'completed' || current.state === 'failed' || current.state === 'cancelled') {
+        return current;
+      }
+      if (!current.cancelRequested) {
+        await this.database.execute(
+          'UPDATE relay_jobs SET cancel_requested = 1, updated_at = ? WHERE assistant_message_id = ? AND client_turn_id = ? AND cancel_requested = 0',
+          [requestedAt, assistantMessageId, clientTurnId]
+        );
+      }
+      return {
+        assistantMessageId: current.assistantMessageId,
+        clientTurnId: current.clientTurnId,
+        relayJobId: current.relayJobId,
+        profileRevision: current.profileRevision,
+        lastAppliedSequence: current.lastAppliedSequence,
+        state: current.state,
+        cancelRequested: true
+      };
+    });
+  }
+
   async listRelayJobBindings(): Promise<Array<RelayJobBinding>> {
     const rows = await this.database.query(
-      "SELECT assistant_message_id, client_turn_id, relay_job_id, profile_revision, state, last_applied_seq FROM relay_jobs WHERE (state IN ('submitting', 'queued', 'running') OR (state IN ('completed', 'failed', 'cancelled') AND acknowledged_at IS NULL)) ORDER BY updated_at ASC"
+      "SELECT assistant_message_id, client_turn_id, relay_job_id, profile_revision, state, last_applied_seq, cancel_requested FROM relay_jobs WHERE (state IN ('submitting', 'queued', 'running') OR (state IN ('completed', 'failed', 'cancelled') AND acknowledged_at IS NULL)) ORDER BY updated_at ASC"
     );
     const result: Array<RelayJobBinding> = [];
     for (let index = 0; index < rows.length; index += 1) {
@@ -366,7 +408,7 @@ export class RelationalChatRepository implements ChatRepositoryPort, AssistantDr
   async listRelaySubmissionCandidates(): Promise<Array<RelaySubmissionCandidate>> {
     return await this.database.transaction(async (): Promise<Array<RelaySubmissionCandidate>> => {
       const rows = await this.database.query(
-        "SELECT assistant_message_id, user_message_id, client_turn_id, relay_job_id, profile_revision, state, last_applied_seq, upload_ids FROM relay_jobs WHERE state = 'submitting' AND relay_job_id IS NULL ORDER BY updated_at ASC"
+        "SELECT assistant_message_id, user_message_id, client_turn_id, relay_job_id, profile_revision, state, last_applied_seq, upload_ids, cancel_requested FROM relay_jobs WHERE state = 'submitting' AND relay_job_id IS NULL AND cancel_requested = 0 ORDER BY updated_at ASC"
       );
       const candidates: Array<RelaySubmissionCandidate> = [];
       for (let index = 0; index < rows.length; index += 1) {
@@ -434,7 +476,7 @@ export class RelationalChatRepository implements ChatRepositoryPort, AssistantDr
     }
     return await this.database.transaction(async (): Promise<RelayEventApplyResult> => {
       const rows = await this.database.query(
-        'SELECT client_turn_id, relay_job_id, profile_revision, state, last_applied_seq FROM relay_jobs WHERE assistant_message_id = ?',
+        'SELECT client_turn_id, relay_job_id, profile_revision, state, last_applied_seq, cancel_requested FROM relay_jobs WHERE assistant_message_id = ?',
         [binding.assistantMessageId]
       );
       if (rows.length !== 1) {
@@ -513,7 +555,8 @@ export class RelationalChatRepository implements ChatRepositoryPort, AssistantDr
         relayJobId: current.relayJobId,
         profileRevision: current.profileRevision,
         lastAppliedSequence: event.seq,
-        state: nextState
+        state: nextState,
+        cancelRequested: current.cancelRequested
       };
       return { outcome: 'applied', binding: next, terminal: isTerminalEvent(event) };
     });
@@ -530,7 +573,7 @@ export class RelationalChatRepository implements ChatRepositoryPort, AssistantDr
     }
     await this.database.transaction(async (): Promise<void> => {
       const rows = await this.database.query(
-        'SELECT client_turn_id, relay_job_id, state, last_applied_seq, acknowledged_at FROM relay_jobs WHERE assistant_message_id = ?',
+        'SELECT client_turn_id, relay_job_id, state, last_applied_seq, acknowledged_at, cancel_requested FROM relay_jobs WHERE assistant_message_id = ?',
         [binding.assistantMessageId]
       );
       if (rows.length !== 1 || rows[0].get('client_turn_id') !== binding.clientTurnId || rows[0].get('relay_job_id') !== binding.relayJobId ||
@@ -864,11 +907,13 @@ function mapRelayJobBindingRowWithAssistant(row: PersistenceRow, assistantMessag
   const profileRevision = row.get('profile_revision');
   const state = row.get('state');
   const lastAppliedSequence = row.get('last_applied_seq');
+  const cancelRequested = row.get('cancel_requested');
   if (
     clientTurnId === undefined || relayJobId === undefined || profileRevision === undefined || state === undefined || lastAppliedSequence === undefined ||
     !isOpaqueId(assistantMessageId) || typeof clientTurnId !== 'string' || !isOpaqueId(clientTurnId) ||
     (relayJobId !== null && (typeof relayJobId !== 'string' || !isOpaqueId(relayJobId))) ||
-    !isProfileRevision(profileRevision) || !isRelayBindingState(state) || !isSequence(lastAppliedSequence)
+    !isProfileRevision(profileRevision) || !isRelayBindingState(state) || !isSequence(lastAppliedSequence) ||
+    (cancelRequested !== 0 && cancelRequested !== 1)
   ) {
     throw new PersistenceFailure('invalid_row');
   }
@@ -878,7 +923,8 @@ function mapRelayJobBindingRowWithAssistant(row: PersistenceRow, assistantMessag
     relayJobId: relayJobId === null ? undefined : relayJobId as string,
     profileRevision: profileRevision as number,
     lastAppliedSequence: lastAppliedSequence as number,
-    state: state as RelayJobState | 'submitting'
+    state: state as RelayJobState | 'submitting',
+    cancelRequested: cancelRequested === 1
   };
 }
 

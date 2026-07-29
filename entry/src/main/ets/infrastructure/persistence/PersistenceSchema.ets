@@ -8,6 +8,7 @@ import {
   SCHEMA_V4_SQL,
   SCHEMA_V5_SQL,
   SCHEMA_V6_SQL,
+  SCHEMA_V7_SQL,
   TANGBAO_SCHEMA_VERSION
 } from './PersistenceContracts';
 
@@ -15,7 +16,7 @@ import {
 export async function migrateTangbaoSchema(database: PersistenceGateway): Promise<void> {
   const rows = await database.query('PRAGMA user_version');
   const version = readUserVersion(rows);
-  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== TANGBAO_SCHEMA_VERSION) {
+  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== TANGBAO_SCHEMA_VERSION) {
     throw new PersistenceFailure('migration_unsupported');
   }
 
@@ -49,6 +50,7 @@ export async function migrateTangbaoSchema(database: PersistenceGateway): Promis
         await database.execute(SCHEMA_V6_SQL[index]);
       }
     }
+    await ensureColumn(database, 'relay_jobs', 'cancel_requested', SCHEMA_V7_SQL[0]);
     if (version !== TANGBAO_SCHEMA_VERSION) {
       await database.execute(`PRAGMA user_version = ${TANGBAO_SCHEMA_VERSION}`);
     }

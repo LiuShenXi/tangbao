@@ -57,7 +57,7 @@ function messageForPersistenceFailure(
 }
 
 export const TANGBAO_DATABASE_NAME: string = 'tangbao-chat.db';
-export const TANGBAO_SCHEMA_VERSION: number = 6;
+export const TANGBAO_SCHEMA_VERSION: number = 7;
 export const ATTACHMENTS_DIRECTORY: string = 'attachments';
 export const DRAFT_CHECKPOINT_DELAY_MS: number = 750;
 
@@ -210,6 +210,14 @@ export const SCHEMA_V6_SQL: Array<string> = [
   'DROP TABLE sessions_v5',
   'CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC)',
   'CREATE INDEX IF NOT EXISTS idx_messages_session_created_at ON messages(session_id, created_at)'
+];
+
+/**
+ * A local Stop can arrive before the create-job response. Persist its intent
+ * separately from relay terminal state so recovery never resubmits that turn.
+ */
+export const SCHEMA_V7_SQL: Array<string> = [
+  'ALTER TABLE relay_jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0'
 ];
 
 /**

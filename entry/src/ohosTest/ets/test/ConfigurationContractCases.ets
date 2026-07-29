@@ -119,6 +119,7 @@ class FakeChatRepository implements ChatRepositoryPort {
   async saveMessages(_messages: Array<ChatMessage>): Promise<void> {}
   async listAttachments(_messageId: string): Promise<Array<Attachment>> { return []; }
   async listSearchSources(_messageIds: Array<string>): Promise<Array<SearchSource>> { return []; }
+  async listToolActivities(_messageIds: Array<string>): Promise<Array<ToolActivity>> { return []; }
   async saveAttachments(_attachments: Array<Attachment>): Promise<void> {}
   async saveSearchSources(_sources: Array<SearchSource>): Promise<void> {}
   async saveToolActivities(_activities: Array<ToolActivity>): Promise<void> {}
@@ -137,6 +138,7 @@ class FakeChatRepository implements ChatRepositoryPort {
   async restartRelayAssistantTurn(_session: ChatSession, _userMessage: ChatMessage, _assistantPlaceholder: ChatMessage, _clientTurnId: string, _profileRevision: number): Promise<boolean> { return false; }
   async setRelayUploadIds(_assistantMessageId: string, _clientTurnId: string, _uploadIds: Array<string>): Promise<void> {}
   async bindRelayJob(_assistantMessageId: string, _clientTurnId: string, _job: RelayJobDescriptor): Promise<RelayJobBinding> { throw new Error('fixture-only relay binding is unavailable'); }
+  async requestRelayCancellation(_assistantMessageId: string, _clientTurnId: string, _requestedAt: number): Promise<RelayJobBinding> { throw new Error('fixture-only relay binding is unavailable'); }
   async listRelayJobBindings(): Promise<Array<RelayJobBinding>> { return []; }
   async listRelaySubmissionCandidates(): Promise<Array<RelaySubmissionCandidate>> { return []; }
   async applyRelayEvent(_binding: RelayJobBinding, _event: RelayEvent, _updatedAt: number): Promise<RelayEventApplyResult> { throw new Error('fixture-only relay events are unavailable'); }

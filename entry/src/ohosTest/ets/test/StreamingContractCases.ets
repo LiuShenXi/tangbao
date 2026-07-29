@@ -3,7 +3,12 @@ import { ChatMessage, ResponseStreamEvent } from '../../../main/ets/domain/chat/
 import { ModelProfile, ModelSelection, SOL_MODEL_PROFILE, TERRA_MODEL_PROFILE } from '../../../main/ets/domain/model/ModelProfile';
 import { ApiKeyVaultPort, ResponseStreamObserver } from '../../../main/ets/domain/ports/ChatPorts';
 import { ResponsesEventDecoder } from '../../../main/ets/infrastructure/network/ResponsesEventDecoder';
-import { ResponsesImageDataUrl, ResponsesRequestBuilder, ResponsesRequestDto } from '../../../main/ets/infrastructure/network/ResponsesRequestBuilder';
+import {
+  DEFAULT_ASSISTANT_INSTRUCTIONS,
+  ResponsesImageDataUrl,
+  ResponsesRequestBuilder,
+  ResponsesRequestDto
+} from '../../../main/ets/infrastructure/network/ResponsesRequestBuilder';
 import {
   HttpStreamStart,
   HttpStreamingGateway,
@@ -37,6 +42,12 @@ export function verifyRequestBuilderUsesBothModelsAllEffortsAndTwelveTurns(): vo
       assertCondition(built.body.model === profiles[profileIndex].modelId, 'The selected profile model ID must be used.');
       assertCondition(built.body.reasoning.effort === efforts[effortIndex], 'The selected reasoning effort must be used.');
       assertCondition(built.body.store === false && built.body.stream, 'Streaming requests must be non-stored.');
+      assertCondition(
+        built.body.instructions === DEFAULT_ASSISTANT_INSTRUCTIONS &&
+          built.body.instructions.indexOf('![简短说明](https://直接图片资源)') >= 0 &&
+          built.body.instructions.indexOf('普通 Markdown 链接') >= 0,
+        'The legacy request builder must retain the same explicit direct-image Markdown instruction as the active relay path.'
+      );
       assertCondition(built.body.input.length === 25, 'Only the latest twelve complete text turns plus the current message may be sent.');
       assertCondition(built.body.input[0].content[0].text === 'u3', 'The oldest two turns must be excluded at the request boundary.');
       for (let historyIndex = 0; historyIndex < built.body.input.length - 1; historyIndex += 1) {

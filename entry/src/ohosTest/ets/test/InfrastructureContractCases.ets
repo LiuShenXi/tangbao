@@ -166,8 +166,20 @@ class CapturingRelayObserver implements RelayEventObserver {
   readonly events: Array<RelayEvent> = [];
   readonly states: Array<string> = [];
 
-  onEvent(event: RelayEvent): void { this.events.push(event); }
+  async onEvent(event: RelayEvent): Promise<void> { this.events.push(event); }
   onConnectionState(state: 'connected' | 'recovering' | 'offline'): void { this.states.push(state); }
+}
+
+/** Simulates a local RDB/application failure after the relay has delivered an event. */
+class RejectingRelayObserver implements RelayEventObserver {
+  attempts = 0;
+
+  async onEvent(_event: RelayEvent): Promise<void> {
+    this.attempts += 1;
+    throw new Error('fixture-only local relay apply failure');
+  }
+
+  onConnectionState(_state: 'connected' | 'recovering' | 'offline'): void {}
 }
 
 class FakeRelayGateway implements RelayHttpGateway {
@@ -178,12 +190,19 @@ class FakeRelayGateway implements RelayHttpGateway {
   accessTokenExpiresAt = Date.now() + 60_000;
   refreshes = 0;
   nextJobStatus = 200;
+  enforceRefreshRotation = false;
+  private expectedRefreshToken = 'stored-refresh';
 
-  async request(_method: 'GET' | 'POST' | 'PUT' | 'DELETE', url: string, authorization: string | undefined, _body?: string | ArrayBuffer, _contentType?: string, caPem?: string): Promise<RelayHttpResponse> {
+  async request(_method: 'GET' | 'POST' | 'PUT' | 'DELETE', url: string, authorization: string | undefined, body?: string | ArrayBuffer, _contentType?: string, caPem?: string): Promise<RelayHttpResponse> {
     this.requestCaData.push(caPem);
     this.requestUrls.push(url);
     if (url.indexOf('/v1/auth/refresh') >= 0) {
+      const bodyText = typeof body === 'string' ? body : '';
+      if (this.enforceRefreshRotation && bodyText.indexOf('"refreshToken":"' + this.expectedRefreshToken + '"') < 0) {
+        return { statusCode: 401, body: '' };
+      }
       this.refreshes += 1;
+      this.expectedRefreshToken = 'relay-refresh-' + this.refreshes.toString();
       return { statusCode: 200, body: relaySessionBody(this.refreshes, this.accessTokenExpiresAt) };
     }
     if (authorization !== undefined) {
@@ -370,6 +389,18 @@ export async function verifyRelayRefreshesAccessPerOperationAndMapsSafeFailures(
   throw new Error('An unconfigured relay install must reject job access.');
 }
 
+export async function verifyRelaySerializesRefreshTokenRotation(): Promise<void> {
+  const vault = new FakeRefreshCredentialVault('stored-refresh');
+  const gateway = new FakeRelayGateway();
+  gateway.enforceRefreshRotation = true;
+  const adapter = new RelayNetworkAdapter(new RelayClientConfiguration('https://relay.example.test'), vault, gateway);
+  await Promise.all([adapter.getJob('relay-job-a'), adapter.getJob('relay-job-b')]);
+  assertCondition(
+    gateway.refreshes === 2 && gateway.jobAuthorizations.length === 2 && vault.saves === 2,
+    'Concurrent relay operations must serialize single-use refresh rotation while still issuing a fresh access credential per request.'
+  );
+}
+
 export async function verifyRelayPassesTheOptionalDebugCaToReplayBatches(): Promise<void> {
   const gateway = new FakeRelayGateway();
   gateway.bufferedEvents = 'id: 1\nevent: terminal\ndata: {"seq":1,"type":"terminal","status":"completed"}\n\n';
@@ -393,6 +424,27 @@ export async function verifyRelayPollsFiniteBatchesInSequenceUntilTerminal(): Pr
     observer.events.length === 2 && observer.events[0].type === 'text_delta' &&
       observer.events[1].type === 'terminal' && observer.states[0] === 'recovering',
     'Finite replay batches must deliver safe events through the one SSE decoder boundary and stop at terminal.'
+  );
+}
+
+export async function verifyRelayDoesNotAcceptTerminalBeforeLocalApply(): Promise<void> {
+  const gateway = new FakeRelayGateway();
+  gateway.bufferedEvents = 'id: 1\nevent: terminal\ndata: {"seq":1,"type":"terminal","status":"completed"}\n\n';
+  const adapter = new RelayNetworkAdapter(new RelayClientConfiguration('https://relay.example.test'), new FakeRefreshCredentialVault('stored-refresh'), gateway);
+  const rejecting = new RejectingRelayObserver();
+  let rejected = false;
+  try {
+    await adapter.replayOnce('relay-job', 'Bearer fixture-access', 0, rejecting);
+  } catch (_) {
+    rejected = true;
+  }
+  assertCondition(rejected && rejecting.attempts === 1, 'A local event-apply rejection must reject the replay batch before its terminal can advance the transport cursor.');
+
+  const recovered = new CapturingRelayObserver();
+  const progress = await adapter.replayOnce('relay-job', 'Bearer fixture-access', 0, recovered);
+  assertCondition(
+    progress.terminal && progress.lastSequence === 1 && recovered.events.length === 1 && recovered.events[0].type === 'terminal',
+    'The unchanged durable cursor must replay the same terminal after the local write recovers.'
   );
 }
 
@@ -493,8 +545,10 @@ export const INFRASTRUCTURE_CONTRACT_CASES: Array<InfrastructureContractCase> = 
   { name: 'preserves normalized relay delta whitespace', verify: verifyRelayDecoderPreservesNormalizedDeltaWhitespace },
   { name: 'requires a configured injected HTTPS relay ingress', verify: verifyRelayConfigurationRequiresAnInjectedHttpsInstallValue },
   { name: 'refreshes relay access per operation and maps safe failures', verify: verifyRelayRefreshesAccessPerOperationAndMapsSafeFailures },
+  { name: 'serializes rotating refresh credentials across concurrent relay operations', verify: verifyRelaySerializesRefreshTokenRotation },
   { name: 'passes an optional debug CA to finite relay replay batches', verify: verifyRelayPassesTheOptionalDebugCaToReplayBatches },
   { name: 'polls finite relay batches until terminal without native GET SSE callbacks', verify: verifyRelayPollsFiniteBatchesInSequenceUntilTerminal },
+  { name: 'keeps a terminal relay batch replayable until local application succeeds', verify: verifyRelayDoesNotAcceptTerminalBeforeLocalApply },
   { name: 'refreshes expiring relay access before a finite replay batch', verify: verifyRelayRefreshesAnExpiringAccessTokenBeforeFiniteReplay },
   { name: 'validates profile drafts without saving them', verify: verifyRelayValidatesDraftProfilesWithoutSavingThem },
   { name: 'maps safe retryable relay terminal categories', verify: verifyRelayTerminalDecoderMapsSafeRetryableCategories }

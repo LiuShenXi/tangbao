@@ -2,6 +2,7 @@ import { reduceRequestState } from '../RequestStateReducer';
 import { Attachment, ChatMessage, ChatSession, NormalizedImage, ResponseStreamEvent, SearchAction, SearchSource, TokenUsage, ToolActivity } from '../../domain/chat/ChatEntities';
 import { deriveSessionTitle, selectRecentConversationTurns } from '../../domain/chat/ConversationPolicy';
 import { appError, AppError } from '../../domain/common/AppError';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { ModelKind, ModelSelection, ReasoningEffort, resolveModelSelection } from '../../domain/model/ModelProfile';
 import {
   ChatRepositoryPort,
@@ -23,6 +24,8 @@ import { MediaAcquisitionResult } from '../media/MediaAcquisitionService';
 import { MediaFailure } from '../../domain/media/MediaPolicies';
 
 export const CHAT_UI_UPDATE_DELAY_MS: number = 50;
+const RELAY_LOG_DOMAIN: number = 0x5442;
+const RELAY_LOG_TAG: string = 'TangbaoRelay';
 
 export interface ChatClock {
   now(): number;
@@ -49,6 +52,8 @@ export interface ChatViewState {
   messageAttachments: Array<Attachment>;
   /** Typed source records projected by message id for both live and reopened replies. */
   messageSources: Array<SearchSource>;
+  /** Safe structured tool progress projected by assistant message, including reopened rows. */
+  messageActivities: Array<ToolActivity>;
   selection?: ModelSelection;
   /** Safe projection of models with a stored credential; never contains a key. */
   availableModelKinds: Array<ModelKind>;
@@ -95,6 +100,13 @@ interface ActiveRun {
   searchFallbackUsed: boolean;
   acceptingEvents: boolean;
   finishing: boolean;
+  cancelRequested: boolean;
+}
+
+interface PendingSend {
+  id: string;
+  hasDraftAttachments: boolean;
+  cancelRequested: boolean;
 }
 
 class ActiveRunObserver implements RelayEventObserver {
@@ -106,8 +118,8 @@ class ActiveRunObserver implements RelayEventObserver {
     this.run = run;
   }
 
-  onEvent(event: RelayEvent): void {
-    this.orchestrator.acceptRelayEvent(this.run, event);
+  onEvent(event: RelayEvent): Promise<void> {
+    return this.orchestrator.acceptRelayEvent(this.run, event);
   }
 
   onConnectionState(state: 'connected' | 'recovering' | 'offline'): void {
@@ -166,6 +178,8 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
   private readonly searchUnavailableModels: Set<ModelKind> = new Set<ModelKind>();
   private state: ChatViewState = emptyViewState();
   private activeRun: ActiveRun | undefined = undefined;
+  /** Local preflight remains internally distinct but always projects the existing Stop UI state. */
+  private pendingSend: PendingSend | undefined = undefined;
   private eventTail: Promise<void> = Promise.resolve();
   private commandTail: Promise<void> = Promise.resolve();
   /** Startup, foreground, and future network restoration share one recovery sequence. */
@@ -217,7 +231,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
 
   async addDraftPhotos(): Promise<MediaAcquisitionResult> {
     return await this.enqueueCommand(async (): Promise<MediaAcquisitionResult> => {
-      if (this.activeRun !== undefined || !(await this.ensureComposerDraft())) {
+      if (this.hasActiveRequest() || !(await this.ensureComposerDraft())) {
         return { kind: 'failed', attachments: [] };
       }
       return await this.media!.draft.addPhotos();
@@ -226,7 +240,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
 
   async addDraftCameraPhoto(): Promise<MediaAcquisitionResult> {
     return await this.enqueueCommand(async (): Promise<MediaAcquisitionResult> => {
-      if (this.activeRun !== undefined || !(await this.ensureComposerDraft())) {
+      if (this.hasActiveRequest() || !(await this.ensureComposerDraft())) {
         return { kind: 'failed', attachments: [] };
       }
       return await this.media!.draft.addCameraPhoto();
@@ -235,7 +249,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
 
   async removeDraftAttachment(attachmentId: string): Promise<boolean> {
     return await this.enqueueCommand(async (): Promise<boolean> => {
-      if (this.activeRun !== undefined || this.media === undefined) {
+      if (this.hasActiveRequest() || this.media === undefined) {
         return false;
       }
       return await this.media.draft.remove(attachmentId);
@@ -244,7 +258,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
 
   async openSession(sessionId: string): Promise<boolean> {
     return await this.enqueueCommand(async (): Promise<boolean> => {
-      if (this.activeRun !== undefined) {
+      if (this.hasActiveRequest()) {
         return false;
       }
       const loaded = await this.repository.getSession(sessionId);
@@ -268,6 +282,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         request: initialRequestState(),
         messageAttachments: attachments,
         messageSources: await this.repository.listSearchSources(messageIds(messages)),
+        messageActivities: await this.repository.listToolActivities(messageIds(messages)),
         selection: selection,
         availableModelKinds: modelKindsFor(settings),
         contextTruncated: false
@@ -278,27 +293,71 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
   }
 
   async startNewSession(): Promise<void> {
+    if (this.hasActiveRequest()) {
+      return;
+    }
+    // The header action must render an empty chat before any profile/auth
+    // refresh. A ready conversation already has this safe selection in memory.
+    this.publishEmptyNewSession();
     await this.enqueueCommand(async (): Promise<void> => {
-      if (this.activeRun !== undefined) {
+      if (this.hasActiveRequest()) {
         return;
       }
-      const settings = await this.settings.load();
-      const selection = fallbackSelectionFor(settings, settings.lastModelKind, undefined);
-      if (selection !== undefined && selection.profile.kind !== settings.lastModelKind) {
-        await this.settings.saveSelection(selection);
+      // Another idle command (for example opening a drawer row) can have
+      // been queued before this one. Reassert the user's newer New Chat
+      // intent after that command has settled, so it cannot republish an old
+      // transcript over the synchronously cleared surface.
+      this.publishEmptyNewSession();
+      // The visible session switch is already complete. Draft disposal and a
+      // missing bootstrap projection are best-effort follow-up work: neither
+      // may turn a successful New Chat tap into a generic page error.
+      try {
+        await this.discardComposerDraft();
+      } catch (_) {}
+      // Bootstrap has no projection to reuse. It may load settings only after
+      // the empty state is already visible; normal header + never waits here.
+      if (this.state.selection === undefined) {
+        try {
+          const settings = await this.settings.load();
+          const selection = fallbackSelectionFor(settings, settings.lastModelKind, undefined);
+          if (selection !== undefined && selection.profile.kind !== settings.lastModelKind) {
+            try {
+              await this.settings.saveSelection(selection);
+            } catch (_) {}
+          }
+          this.state = {
+            session: this.state.session,
+            messages: this.state.messages.slice(),
+            request: this.state.request,
+            messageAttachments: this.state.messageAttachments.slice(),
+            messageSources: this.state.messageSources.slice(),
+            messageActivities: this.state.messageActivities.slice(),
+            selection: selection,
+            availableModelKinds: modelKindsFor(settings),
+            contextTruncated: this.state.contextTruncated
+          };
+          this.publish(true);
+        } catch (_) {
+          // Configuration has its own typed retry/error surface. New Chat
+          // remains a completed local session transition even while it is
+          // unavailable, so the page must not surface a request failure.
+        }
       }
-      await this.discardComposerDraft();
-      this.state = {
-        messages: [],
-        request: initialRequestState(),
-        messageAttachments: [],
-        messageSources: [],
-        selection: selection,
-        availableModelKinds: modelKindsFor(settings),
-        contextTruncated: false
-      };
-      this.publish(true);
     });
+  }
+
+  private publishEmptyNewSession(): void {
+    this.state = {
+      messages: [],
+      request: initialRequestState(),
+      messageAttachments: [],
+      messageSources: [],
+      messageActivities: [],
+      selection: this.state.selection,
+      availableModelKinds: this.state.availableModelKinds.slice(),
+      contextTruncated: false
+    };
+    this.publish(true);
   }
 
   /** Drawer projection only; messages remain loaded through openSession. */
@@ -312,7 +371,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
   /** Renaming is idle-only so no stream can race its current session metadata. */
   async renameSession(sessionId: string, title: string): Promise<boolean> {
     return await this.enqueueCommand(async (): Promise<boolean> => {
-      if (this.activeRun !== undefined) {
+      if (this.hasActiveRequest()) {
         return false;
       }
       const normalizedTitle = normalizeSessionTitle(title);
@@ -338,6 +397,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
           request: this.state.request,
           messageAttachments: this.state.messageAttachments.slice(),
           messageSources: this.state.messageSources.slice(),
+          messageActivities: this.state.messageActivities.slice(),
           selection: this.state.selection,
           availableModelKinds: this.state.availableModelKinds.slice(),
           contextTruncated: this.state.contextTruncated
@@ -350,6 +410,9 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
 
   async selectModel(input: ChatSelectionInput): Promise<boolean> {
     return await this.enqueueCommand(async (): Promise<boolean> => {
+      if (this.hasActiveRequest()) {
+        return false;
+      }
       const settings = await this.settings.load();
       const selection = selectionFor(settings, input.modelKind, input.effort);
       if (selection === undefined) {
@@ -364,6 +427,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         request: this.state.request,
         messageAttachments: this.state.messageAttachments.slice(),
         messageSources: this.state.messageSources.slice(),
+        messageActivities: this.state.messageActivities.slice(),
         selection: selection,
         availableModelKinds: modelKindsFor(settings),
         contextTruncated: this.state.contextTruncated
@@ -374,10 +438,32 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
   }
 
   async send(input: ChatSendInput): Promise<boolean> {
+    const hasDraftAttachments = this.hasDraftAttachments();
+    if (this.hasActiveRequest() || (input.text.trim().length === 0 && !hasDraftAttachments)) {
+      return false;
+    }
+    const pending: PendingSend = {
+      id: this.ids.next(),
+      hasDraftAttachments: hasDraftAttachments,
+      cancelRequested: false
+    };
+    this.pendingSend = pending;
+    this.state = {
+      session: this.state.session,
+      messages: this.state.messages.slice(),
+      request: reduceRequestState(initialRequestState(), { kind: 'start', requestId: pending.id }),
+      messageAttachments: this.state.messageAttachments.slice(),
+      messageSources: this.state.messageSources.slice(),
+      messageActivities: this.state.messageActivities.slice(),
+      selection: this.state.selection,
+      availableModelKinds: this.state.availableModelKinds.slice(),
+      contextTruncated: this.state.contextTruncated
+    };
+    this.publish(true);
     return await this.enqueueCommand(async (): Promise<boolean> => {
-      const hasDraftAttachments = this.hasDraftAttachments();
-      if (this.activeRun !== undefined || (input.text.trim().length === 0 && !hasDraftAttachments)) {
-        return false;
+      if (pending.cancelRequested) {
+        this.clearCancelledPendingSend(pending);
+        return true;
       }
       let finalized: FinalizedAttachmentDraft | undefined = undefined;
       try {
@@ -410,7 +496,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         const assistant = streamingAssistant(this.ids.next(), session.id, selection, now);
         const clientTurnId = this.ids.next();
         const history = selectRecentConversationTurns(persistedMessages);
-        if (hasDraftAttachments) {
+        if (pending.hasDraftAttachments) {
           if (this.media === undefined || this.draftSessionId !== session.id) {
             this.failPreNetwork(new MediaFailure('media_unavailable'));
             return false;
@@ -423,13 +509,14 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
           this.draftSessionId = undefined;
         }
         const run = makeRun(
-          this.ids.next(), clientTurnId, session, user, assistant, selection, history, attachments,
+          pending.id, clientTurnId, session, user, assistant, selection, history, attachments,
           this.webSearchEnabledFor(selection.profile.kind)
         );
         if (!run.webSearchEnabled) {
           this.markSearchUnavailable(run);
         }
         this.activeRun = run;
+        this.pendingSend = undefined;
         this.state = {
           session: session,
           messages: persistedMessages.concat([user, assistant]),
@@ -438,14 +525,22 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
           }),
           messageAttachments: persistedAttachments.concat(attachments),
           messageSources: this.state.messageSources.slice(),
+          messageActivities: this.state.messageActivities.slice(),
           selection: selection,
           availableModelKinds: modelKindsFor(settings),
           contextTruncated: history.length < persistedMessages.length
         };
         this.publish(true);
+        if (pending.cancelRequested) {
+          await this.cancelRunBeforeBinding(run);
+          return true;
+        }
         void this.beginRelay(run);
         return true;
       } catch (error) {
+        if (this.pendingSend === pending) {
+          this.pendingSend = undefined;
+        }
         if (finalized !== undefined && this.media !== undefined) {
           try {
             await this.media.draft.restore(finalized);
@@ -460,7 +555,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
   /** Retry failed/cancelled/interrupted replies or regenerate a completed reply without new rows. */
   async restartAssistant(assistantMessageId: string, selectionInput?: ChatSelectionInput): Promise<boolean> {
     return await this.enqueueCommand(async (): Promise<boolean> => {
-      if (this.activeRun !== undefined || this.state.session === undefined) {
+      if (this.hasActiveRequest() || this.state.session === undefined) {
         return false;
       }
       const assistantIndex = findAssistantIndex(this.state.messages, assistantMessageId);
@@ -511,6 +606,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         }),
         messageAttachments: this.state.messageAttachments.slice(),
         messageSources: withoutSourcesForMessage(this.state.messageSources, assistant.id),
+        messageActivities: withoutActivitiesForMessage(this.state.messageActivities, assistant.id),
         selection: selection,
         availableModelKinds: modelKindsFor(settings),
         contextTruncated: history.length < excludingTurn(this.state.messages, previousUser.id, previousAssistant.id).length
@@ -522,25 +618,40 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
   }
 
   async stop(): Promise<boolean> {
-    return await this.enqueueCommand(async (): Promise<boolean> => {
-      const run = this.activeRun;
-      if (run === undefined || run.binding?.relayJobId === undefined) {
-        return false;
-      }
-      try {
-        await this.relay.cancel(run.binding.relayJobId);
-        this.acceptRelayConnectionState(run, 'recovering');
-      } catch (_) {
-        this.acceptRelayConnectionState(run, 'offline');
-      }
+    const pending = this.pendingSend;
+    if (pending !== undefined) {
+      pending.cancelRequested = true;
+      // No durable user/assistant turn exists during preflight. Restore the
+      // composer immediately instead of leaving a visible Stop control while
+      // queued settings work eventually observes this cancellation intent.
+      this.clearCancelledPendingSend(pending);
       return true;
-    });
+    }
+    const run = this.activeRun;
+    if (run === undefined) {
+      return false;
+    }
+    run.cancelRequested = true;
+    try {
+      run.binding = await this.repository.requestRelayCancellation(run.assistant.id, run.clientTurnId, this.clock.now());
+      const relayJobId = run.binding.relayJobId;
+      // User cancellation is a local terminal action. Commit that durable
+      // terminal row before waiting on a mobile network round trip; the saved
+      // cancellation intent makes a failed/later relay cancel recoverable.
+      await this.finishRun(run, 'cancelled', undefined, relayJobId !== undefined);
+      if (relayJobId !== undefined) {
+        void this.cancelRelayJobInBackground(relayJobId);
+      }
+    } catch (_) {
+      this.acceptRelayConnectionState(run, 'offline');
+    }
+    return true;
   }
 
   /** Delete is explicitly idle-only; active streams must be stopped first. */
   async deleteSession(sessionId: string): Promise<boolean> {
     return await this.enqueueCommand(async (): Promise<boolean> => {
-      if (this.activeRun !== undefined) {
+      if (this.hasActiveRequest()) {
         return false;
       }
       await this.repository.deleteSession(sessionId);
@@ -614,6 +725,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       try {
         await this.recoverRelayJobsNow();
       } catch (_) {
+        hilog.warn(RELAY_LOG_DOMAIN, RELAY_LOG_TAG, 'stage=recovery_scan_failed');
         // The next foreground/network restoration retries the same durable
         // binding or client-turn id. Do not surface adapter detail to pages.
       }
@@ -624,6 +736,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
 
   private async recoverRelayJobsNow(): Promise<void> {
     const bindings = await this.repository.listRelayJobBindings();
+    hilog.info(RELAY_LOG_DOMAIN, RELAY_LOG_TAG, 'stage=recovery_scan bindings=%{public}d', bindings.length);
     for (let index = 0; index < bindings.length; index += 1) {
       const binding = bindings[index];
       if (binding.relayJobId === undefined) {
@@ -633,14 +746,22 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         continue;
       }
       if (isTerminalRelayBinding(binding)) {
+        hilog.info(RELAY_LOG_DOMAIN, RELAY_LOG_TAG, 'stage=recovery_ack state=%{public}s', binding.state);
         await this.acknowledgeTerminalBinding(binding);
         continue;
       }
       try {
+        hilog.info(RELAY_LOG_DOMAIN, RELAY_LOG_TAG, 'stage=recovery_replay state=%{public}s seq=%{public}d', binding.state, binding.lastAppliedSequence);
+        if (binding.cancelRequested) {
+          await this.relay.cancel(binding.relayJobId);
+        }
         await this.relay.replay(binding.relayJobId, binding.lastAppliedSequence, new RecoveryRelayObserver(this, binding));
-      } catch (_) {}
+      } catch (_) {
+        hilog.warn(RELAY_LOG_DOMAIN, RELAY_LOG_TAG, 'stage=recovery_replay_failed state=%{public}s', binding.state);
+      }
     }
     const candidates = await this.repository.listRelaySubmissionCandidates();
+    hilog.info(RELAY_LOG_DOMAIN, RELAY_LOG_TAG, 'stage=recovery_submissions candidates=%{public}d', candidates.length);
     for (let index = 0; index < candidates.length; index += 1) {
       const candidate = candidates[index];
       if (this.activeRun !== undefined && this.activeRun.assistant.id === candidate.assistant.id) {
@@ -672,14 +793,27 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
     }
   }
 
-  acceptRecoveredRelayEvent(binding: RelayJobBinding, event: RelayEvent): void {
-    this.eventTail = this.eventTail.then(async (): Promise<void> => {
+  async acceptRecoveredRelayEvent(binding: RelayJobBinding, event: RelayEvent): Promise<void> {
+    const queued = this.eventTail.then(async (): Promise<void> => {
       const applied = await this.repository.applyRelayEvent(binding, event, this.clock.now());
       if (applied.outcome !== 'applied' || !applied.terminal || applied.binding.relayJobId === undefined) {
         return;
       }
       await this.acknowledgeTerminalBinding(applied.binding);
-    }).catch((): void => {});
+    });
+    this.eventTail = queued.catch((): void => {});
+    try {
+      await queued;
+    } catch (_) {
+      hilog.warn(
+        RELAY_LOG_DOMAIN,
+        RELAY_LOG_TAG,
+        'stage=recovered_event_apply_failed seq=%{public}d type=%{public}s',
+        event.seq,
+        event.type
+      );
+      throw new Error('recovered relay event apply failed');
+    }
   }
 
   async refreshConfiguration(): Promise<void> {
@@ -696,6 +830,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         request: this.state.request,
         messageAttachments: this.state.messageAttachments.slice(),
         messageSources: this.state.messageSources.slice(),
+        messageActivities: this.state.messageActivities.slice(),
         selection: selection,
         availableModelKinds: modelKindsFor(settings),
         contextTruncated: this.state.contextTruncated
@@ -706,8 +841,17 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
 
   private async beginRelay(run: ActiveRun): Promise<void> {
     try {
+      if (this.shouldStopBeforeRelayWork(run)) {
+        return;
+      }
       const uploadIds = await this.uploadAttachments(run.attachments);
+      if (this.shouldStopBeforeRelayWork(run)) {
+        return;
+      }
       await this.repository.setRelayUploadIds(run.assistant.id, run.clientTurnId, uploadIds);
+      if (this.shouldStopBeforeRelayWork(run)) {
+        return;
+      }
       const job = await this.relay.createJob({
         clientTurnId: run.clientTurnId,
         profileKind: run.selection.profile.kind,
@@ -716,6 +860,10 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         uploadIds: uploadIds
       });
       run.binding = await this.repository.bindRelayJob(run.assistant.id, run.clientTurnId, job);
+      if (run.cancelRequested || run.binding.cancelRequested || this.activeRun !== run || !run.acceptingEvents) {
+        await this.relay.cancel(job.id);
+        return;
+      }
       const subscription = await this.relay.replay(job.id, run.binding.lastAppliedSequence, new ActiveRunObserver(this, run));
       run.subscription = subscription;
       if (this.activeRun !== run || !run.acceptingEvents) {
@@ -729,6 +877,36 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       // A recoverable create/replay failure never discards the persisted
       // idempotency key. Foreground/network restoration retries the same turn.
       this.acceptRelayConnectionState(run, 'offline');
+    }
+  }
+
+  private shouldStopBeforeRelayWork(run: ActiveRun): boolean {
+    return run.cancelRequested || this.activeRun !== run || !run.acceptingEvents || run.finishing;
+  }
+
+  private async cancelRunBeforeBinding(run: ActiveRun): Promise<void> {
+    run.cancelRequested = true;
+    try {
+      run.binding = await this.repository.requestRelayCancellation(run.assistant.id, run.clientTurnId, this.clock.now());
+      const relayJobId = run.binding.relayJobId;
+      await this.finishRun(run, 'cancelled', undefined, relayJobId !== undefined);
+      if (relayJobId !== undefined) {
+        void this.cancelRelayJobInBackground(relayJobId);
+      }
+    } catch (_) {
+      // Keep the active Stop surface if cancellation intent could not be made
+      // durable. A later explicit Stop/foreground attempt may safely retry it.
+      this.acceptRelayConnectionState(run, 'offline');
+    }
+  }
+
+  /** Local terminal state must not wait for an authenticated relay round trip. */
+  private async cancelRelayJobInBackground(relayJobId: string): Promise<void> {
+    try {
+      await this.relay.cancel(relayJobId);
+    } catch (_) {
+      // `cancel_requested` is already durable. Cold/foreground recovery will
+      // retry against this same job id without reviving the local assistant.
     }
   }
 
@@ -746,8 +924,8 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
   }
 
   /** Relay-only entry point; page code subscribes to ChatViewState instead. */
-  acceptRelayEvent(run: ActiveRun, event: RelayEvent): void {
-    this.eventTail = this.eventTail.then(async (): Promise<void> => {
+  async acceptRelayEvent(run: ActiveRun, event: RelayEvent): Promise<void> {
+    const queued = this.eventTail.then(async (): Promise<void> => {
       if (this.activeRun !== run || !run.acceptingEvents || run.finishing) {
         return;
       }
@@ -758,6 +936,16 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       const applied = await this.repository.applyRelayEvent(binding, event, this.clock.now());
       run.binding = applied.binding;
       if (applied.outcome === 'duplicate') {
+        // A terminal event may have reached the local transaction before an
+        // in-memory finalization failure. Replaying it must still release the
+        // active UI gate and ACK the relay copy; non-terminal duplicates stay
+        // strict no-ops.
+        if (applied.terminal) {
+          await this.applyEvent(run, responseEventForRelay(event, run.assistant.id));
+          if (run.binding.relayJobId !== undefined) {
+            await this.acknowledgeTerminalBinding(run.binding);
+          }
+        }
         return;
       }
       if (applied.outcome === 'gap') {
@@ -773,21 +961,33 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         run.assistant = withReasoningSummary(run.assistant, event.reasoningSummaryDelta, this.clock.now());
         this.replaceAssistantInState(run.assistant);
       }
+      if (event.type === 'tool_activity' && event.activity !== undefined) {
+        run.activities = appendOrReplaceActivity(run.activities, event.activity);
+        this.replaceMessageActivities(run.assistant.id, run.activities);
+      }
       await this.applyEvent(run, responseEventForRelay(event, run.assistant.id));
       if (applied.terminal && run.binding.relayJobId !== undefined) {
         await this.acknowledgeTerminalBinding(run.binding);
       }
-    }).catch((): void => {
-      // Do not mark a relay-owned answer terminal when the local write is
-      // temporarily unavailable. Its durable cursor is unchanged, so a later
-      // foreground/network recovery can replay the same event without losing
-      // text or acknowledging server-side delivery early.
-      if (run.subscription !== undefined) {
-        run.subscription.close();
-        run.subscription = undefined;
-      }
-      this.acceptRelayConnectionState(run, 'offline');
     });
+    // A rejected application write must reach the finite polling transport.
+    // It then keeps its cursor unchanged and retries this exact batch instead
+    // of accepting its terminal event and leaving the page stuck on Stop.
+    this.eventTail = queued.catch((): void => {});
+    try {
+      await queued;
+    } catch (_) {
+      hilog.warn(
+        RELAY_LOG_DOMAIN,
+        RELAY_LOG_TAG,
+        'stage=event_apply_failed seq=%{public}d type=%{public}s',
+        event.seq,
+        event.type
+      );
+      // The transport needs a rejection to retain its cursor and retry, but
+      // ArkTS must not rethrow an arbitrary platform/RDB object.
+      throw new Error('relay event apply failed');
+    }
   }
 
   acceptRelayConnectionState(run: ActiveRun, deliveryState: 'connected' | 'recovering' | 'offline'): void {
@@ -906,6 +1106,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       request: reduceRequestState(this.state.request, action),
       messageAttachments: this.state.messageAttachments.slice(),
       messageSources: this.state.messageSources.slice(),
+      messageActivities: this.state.messageActivities.slice(),
       selection: this.state.selection,
       availableModelKinds: this.state.availableModelKinds.slice(),
       contextTruncated: this.state.contextTruncated
@@ -929,6 +1130,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       }),
       messageAttachments: this.state.messageAttachments.slice(),
       messageSources: this.state.messageSources.slice(),
+      messageActivities: this.state.messageActivities.slice(),
       selection: this.state.selection,
       availableModelKinds: this.state.availableModelKinds.slice(),
       contextTruncated: this.state.contextTruncated
@@ -1069,6 +1271,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         request: terminalRequest,
         messageAttachments: this.state.messageAttachments.slice(),
         messageSources: this.state.messageSources.slice(),
+        messageActivities: this.state.messageActivities.slice(),
         selection: this.state.selection,
         availableModelKinds: this.state.availableModelKinds.slice(),
         contextTruncated: this.state.contextTruncated
@@ -1091,6 +1294,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
         request: reduceRequestState(this.state.request, terminalAction(run.id, 'interrupted', persistenceError)),
         messageAttachments: this.state.messageAttachments.slice(),
         messageSources: this.state.messageSources.slice(),
+        messageActivities: this.state.messageActivities.slice(),
         selection: this.state.selection,
         availableModelKinds: this.state.availableModelKinds.slice(),
         contextTruncated: this.state.contextTruncated
@@ -1125,6 +1329,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       request: this.state.request,
       messageAttachments: this.state.messageAttachments.slice(),
       messageSources: this.state.messageSources.slice(),
+      messageActivities: this.state.messageActivities.slice(),
       selection: this.state.selection,
       availableModelKinds: this.state.availableModelKinds.slice(),
       contextTruncated: this.state.contextTruncated
@@ -1175,6 +1380,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       },
       messageAttachments: this.state.messageAttachments.slice(),
       messageSources: this.state.messageSources.slice(),
+      messageActivities: this.state.messageActivities.slice(),
       selection: this.state.selection,
       availableModelKinds: this.state.availableModelKinds.slice(),
       contextTruncated: this.state.contextTruncated
@@ -1208,6 +1414,29 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       }
     }
     return undefined;
+  }
+
+  private hasActiveRequest(): boolean {
+    return this.activeRun !== undefined || this.pendingSend !== undefined;
+  }
+
+  private clearCancelledPendingSend(pending: PendingSend): void {
+    if (this.pendingSend !== pending) {
+      return;
+    }
+    this.pendingSend = undefined;
+    this.state = {
+      session: this.state.session,
+      messages: this.state.messages.slice(),
+      request: initialRequestState(),
+      messageAttachments: this.state.messageAttachments.slice(),
+      messageSources: this.state.messageSources.slice(),
+      messageActivities: this.state.messageActivities.slice(),
+      selection: this.state.selection,
+      availableModelKinds: this.state.availableModelKinds.slice(),
+      contextTruncated: this.state.contextTruncated
+    };
+    this.publish(true);
   }
 
   private hasDraftAttachments(): boolean {
@@ -1254,6 +1483,23 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
       request: this.state.request,
       messageAttachments: this.state.messageAttachments.slice(),
       messageSources: sourcesForMessageReplacement(this.state.messageSources, messageId, sources),
+      messageActivities: this.state.messageActivities.slice(),
+      selection: this.state.selection,
+      availableModelKinds: this.state.availableModelKinds.slice(),
+      contextTruncated: this.state.contextTruncated
+    };
+    this.publish(false);
+  }
+
+  /** The relay reducer is the sole owner of tool-event replay; this only projects its typed result. */
+  private replaceMessageActivities(messageId: string, activities: Array<ToolActivity>): void {
+    this.state = {
+      session: this.state.session,
+      messages: this.state.messages.slice(),
+      request: this.state.request,
+      messageAttachments: this.state.messageAttachments.slice(),
+      messageSources: this.state.messageSources.slice(),
+      messageActivities: activitiesForMessageReplacement(this.state.messageActivities, messageId, activities),
       selection: this.state.selection,
       availableModelKinds: this.state.availableModelKinds.slice(),
       contextTruncated: this.state.contextTruncated
@@ -1277,7 +1523,7 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
 }
 
 function emptyViewState(): ChatViewState {
-  return { messages: [], request: initialRequestState(), messageAttachments: [], messageSources: [], availableModelKinds: [], contextTruncated: false };
+  return { messages: [], request: initialRequestState(), messageAttachments: [], messageSources: [], messageActivities: [], availableModelKinds: [], contextTruncated: false };
 }
 
 function preNetworkError(error: Object): AppError {
@@ -1381,7 +1627,8 @@ function makeRun(
     webSearchEnabled: webSearchEnabled,
     searchFallbackUsed: false,
     acceptingEvents: true,
-    finishing: false
+    finishing: false,
+    cancelRequested: false
   };
 }
 
@@ -1395,6 +1642,10 @@ function messageIds(messages: Array<ChatMessage>): Array<string> {
 
 function withoutSourcesForMessage(sources: Array<SearchSource>, messageId: string): Array<SearchSource> {
   return sourcesForMessageReplacement(sources, messageId, []);
+}
+
+function withoutActivitiesForMessage(activities: Array<ToolActivity>, messageId: string): Array<ToolActivity> {
+  return activitiesForMessageReplacement(activities, messageId, []);
 }
 
 function sourcesForMessageReplacement(
@@ -1412,6 +1663,56 @@ function sourcesForMessageReplacement(
     if (replacement[index].messageId === messageId) {
       result.push(replacement[index]);
     }
+  }
+  return result;
+}
+
+/** Keeps the persisted relay event order while replacing one assistant's typed activity projection. */
+function activitiesForMessageReplacement(
+  existing: Array<ToolActivity>,
+  messageId: string,
+  replacement: Array<ToolActivity>
+): Array<ToolActivity> {
+  const result: Array<ToolActivity> = [];
+  for (let index = 0; index < existing.length; index += 1) {
+    if (existing[index].messageId !== messageId) {
+      result.push(existing[index]);
+    }
+  }
+  for (let index = 0; index < replacement.length; index += 1) {
+    if (replacement[index].messageId === messageId) {
+      result.push(replacement[index]);
+    }
+  }
+  return result;
+}
+
+/** Relay activity ids are stable per normalized event; retain prior stages for the completed timeline. */
+function appendOrReplaceActivity(activities: Array<ToolActivity>, next: ToolActivity): Array<ToolActivity> {
+  const result: Array<ToolActivity> = [];
+  let replaced = false;
+  for (let index = 0; index < activities.length; index += 1) {
+    if (activities[index].id === next.id) {
+      result.push(next);
+      replaced = true;
+    } else {
+      result.push(activities[index]);
+    }
+  }
+  // A searching phase can arrive before its structured tool event. Upgrade
+  // that generic started row in place so the live timeline has one start
+  // stage, while later completion remains a separate durable stage.
+  if (!replaced && next.status === 'started') {
+    for (let index = 0; index < result.length; index += 1) {
+      if (result[index].kind === next.kind && result[index].status === 'started') {
+        result[index] = next;
+        replaced = true;
+        break;
+      }
+    }
+  }
+  if (!replaced) {
+    result.push(next);
   }
   return result;
 }
@@ -1450,8 +1751,8 @@ class RecoveryRelayObserver implements RelayEventObserver {
     this.binding = binding;
   }
 
-  onEvent(event: RelayEvent): void {
-    this.orchestrator.acceptRecoveredRelayEvent(this.binding, event);
+  onEvent(event: RelayEvent): Promise<void> {
+    return this.orchestrator.acceptRecoveredRelayEvent(this.binding, event);
   }
 
   onConnectionState(_state: 'connected' | 'recovering' | 'offline'): void {}

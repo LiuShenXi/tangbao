@@ -184,6 +184,8 @@ export class RelayNetworkAdapter implements RelayChatPort, RelayAuthenticationPo
   private readonly vault: RefreshCredentialVaultPort;
   private readonly gateway: RelayHttpGateway;
   private readonly decoder: RelayEventDecoder;
+  /** Serializes single-use refresh-token rotation without caching access tokens. */
+  private authorizationTail: Promise<void> = Promise.resolve();
 
   constructor(
     configuration: RelayClientConfigurationPort,
@@ -210,7 +212,7 @@ export class RelayNetworkAdapter implements RelayChatPort, RelayAuthenticationPo
       return { signedIn: true, offline: true };
     }
     try {
-      const session = await this.refreshSession(refreshToken);
+      const session = await this.serializedRefreshSession();
       return { signedIn: true, sessionId: session.sessionId };
     } catch (error) {
       if (isAuthenticationFailure(error)) {
@@ -355,15 +357,11 @@ export class RelayNetworkAdapter implements RelayChatPort, RelayAuthenticationPo
 
   /** A polling subscription refreshes only near expiry, never once per batch. */
   async replayAuthorization(): Promise<RelaySubscriptionAuthorization> {
-    const refreshToken = await this.vault.load();
-    if (refreshToken === undefined) {
-      throw new RelayClientFailure(appError('authentication', 'Please sign in to continue.', false, 'session_missing'));
-    }
     if (!this.configuration.isConfigured()) {
       throw new RelayClientFailure(appError('networkUnavailable', 'The relay service is not configured.', true, 'relay_unconfigured'));
     }
     try {
-      const session = await this.refreshSession(refreshToken);
+      const session = await this.serializedRefreshSession();
       return { value: 'Bearer ' + session.accessToken, expiresAt: session.accessTokenExpiresAt };
     } catch (error) {
       if (isAuthenticationFailure(error)) {
@@ -382,6 +380,31 @@ export class RelayNetworkAdapter implements RelayChatPort, RelayAuthenticationPo
 
   private async clearSession(): Promise<void> {
     await this.vault.clear();
+  }
+
+  /**
+   * Refresh tokens rotate on every exchange. Load the token only after the
+   * prior exchange has saved its replacement, otherwise foreground/network
+   * recovery can race itself and invalidate a healthy session with a 401.
+   */
+  private async serializedRefreshSession(): Promise<RelaySession> {
+    const next = this.authorizationTail.then(
+      async (): Promise<RelaySession> => await this.refreshStoredSession(),
+      async (): Promise<RelaySession> => await this.refreshStoredSession()
+    );
+    this.authorizationTail = next.then(
+      (): void => {},
+      (): void => {}
+    );
+    return await next;
+  }
+
+  private async refreshStoredSession(): Promise<RelaySession> {
+    const refreshToken = await this.vault.load();
+    if (refreshToken === undefined) {
+      throw new RelayClientFailure(appError('authentication', 'Please sign in to continue.', false, 'session_missing'));
+    }
+    return await this.refreshSession(refreshToken);
   }
 
   /** Refreshes one request/subscription access token and immediately leaves it local to this call. */
@@ -403,12 +426,17 @@ export class RelayNetworkAdapter implements RelayChatPort, RelayAuthenticationPo
       throw new RelayClientFailure(errorForStatus(response.statusCode));
     }
     const decoder = new Utf8SseDecoder();
-    const first = this.publishFrames(decoder.pushText(response.body), observer, afterSequence);
-    const final = this.publishFrames(decoder.finish(), observer, first.lastSequence);
-    return final;
+    const first = await this.publishFrames(decoder.pushText(response.body), observer, afterSequence);
+    const final = await this.publishFrames(decoder.finish(), observer, first.lastSequence);
+    // A complete SSE record normally arrives from `pushText()`, while
+    // `finish()` only flushes an incomplete tail. Keep a terminal recognized
+    // in either path; returning only `final` would erase an already-observed
+    // terminal whenever the flush has no additional frames.
+    return { lastSequence: final.lastSequence, terminal: first.terminal || final.terminal };
   }
 
-  private publishFrames(frames: Array<RelaySseFrame>, observer: RelayEventObserver, cursor: number): RelayReplayProgress {
+  /** Keep replay cursor advancement behind the durable local event cursor. */
+  private async publishFrames(frames: Array<RelaySseFrame>, observer: RelayEventObserver, cursor: number): Promise<RelayReplayProgress> {
     let lastSequence = cursor;
     let terminal = false;
     for (let index = 0; index < frames.length; index += 1) {
@@ -419,7 +447,7 @@ export class RelayNetworkAdapter implements RelayChatPort, RelayAuthenticationPo
       // temporary id exists only to make source/activity records well-formed.
       const event = this.decoder.decodeEvent(frames[index].data, 'relay-message');
       if (event !== undefined) {
-        observer.onEvent(event);
+        await observer.onEvent(event);
         if (event.seq > lastSequence) {
           lastSequence = event.seq;
         }

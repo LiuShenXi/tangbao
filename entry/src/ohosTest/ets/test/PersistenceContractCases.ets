@@ -12,6 +12,7 @@ import {
   SCHEMA_V4_SQL,
   SCHEMA_V5_SQL,
   SCHEMA_V6_SQL,
+  SCHEMA_V7_SQL,
   TANGBAO_SCHEMA_VERSION,
   SqlValue,
   toAttachmentRow,
@@ -80,6 +81,9 @@ class FakePersistenceGateway implements PersistenceGateway {
     if (sql === SCHEMA_V5_SQL[2]) {
       this.seedColumn('relay_jobs', 'acknowledged_at');
     }
+    if (sql === SCHEMA_V7_SQL[0]) {
+      this.seedColumn('relay_jobs', 'cancel_requested');
+    }
   }
 
   async query(sql: string, _args?: Array<SqlValue>): Promise<Array<PersistenceRow>> {
@@ -93,7 +97,7 @@ class FakePersistenceGateway implements PersistenceGateway {
       const result: Array<PersistenceRow> = [];
       const candidates = table === 'messages'
         ? ['stream_owner', 'reasoning_summary']
-        : (table === 'attachments' ? ['thumbnail_path', 'width', 'height', 'byte_size'] : ['user_message_id', 'upload_ids', 'acknowledged_at']);
+        : (table === 'attachments' ? ['thumbnail_path', 'width', 'height', 'byte_size'] : ['user_message_id', 'upload_ids', 'acknowledged_at', 'cancel_requested']);
       for (let index = 0; index < candidates.length; index += 1) {
         if (this.hasColumn(table, candidates[index])) {
           const row = new Map<string, SqlValue>();
@@ -134,6 +138,9 @@ class FakePersistenceGateway implements PersistenceGateway {
     }
     if (table === 'attachments') {
       return this.schemaVersion >= 3;
+    }
+    if (column === 'cancel_requested') {
+      return this.schemaVersion >= 7;
     }
     return this.schemaVersion >= 5;
   }
@@ -220,8 +227,8 @@ export async function verifySchemaMigrationIsVersionedAndIdempotent(): Promise<v
   await migrateTangbaoSchema(database);
   assertCondition(database.transactionEvents[0] === 'begin' && database.transactionEvents[1] === 'commit', 'v0 migration must be transactional.');
   assertCondition(
-    database.executed.length === SCHEMA_V1_SQL.length + SCHEMA_V2_SQL.length + SCHEMA_V3_SQL.length + SCHEMA_V4_SQL.length + SCHEMA_V5_SQL.length + SCHEMA_V6_SQL.length + 1,
-    'v0 migration must create v1 objects, then apply v2-v6 migrations.'
+    database.executed.length === SCHEMA_V1_SQL.length + SCHEMA_V2_SQL.length + SCHEMA_V3_SQL.length + SCHEMA_V4_SQL.length + SCHEMA_V5_SQL.length + SCHEMA_V6_SQL.length + SCHEMA_V7_SQL.length + 1,
+    'v0 migration must create v1 objects, then apply v2-v7 migrations.'
   );
   assertCondition(database.executed.some((sql: string): boolean => sql.indexOf('attachment_cleanup') >= 0), 'Schema must include durable attachment cleanup.');
   assertCondition(!database.executed.some((sql: string): boolean => sql.toLowerCase().indexOf('api_key') >= 0), 'Schema must never declare a credential column.');
@@ -230,7 +237,7 @@ export async function verifySchemaMigrationIsVersionedAndIdempotent(): Promise<v
   versionOne.schemaVersion = 1;
   await migrateTangbaoSchema(versionOne);
   assertCondition(
-    versionOne.executed.length === SCHEMA_V2_SQL.length + SCHEMA_V3_SQL.length + SCHEMA_V4_SQL.length + SCHEMA_V5_SQL.length + SCHEMA_V6_SQL.length + 1 && versionOne.transactionEvents[0] === 'begin' && versionOne.transactionEvents[1] === 'commit',
+    versionOne.executed.length === SCHEMA_V2_SQL.length + SCHEMA_V3_SQL.length + SCHEMA_V4_SQL.length + SCHEMA_V5_SQL.length + SCHEMA_V6_SQL.length + SCHEMA_V7_SQL.length + 1 && versionOne.transactionEvents[0] === 'begin' && versionOne.transactionEvents[1] === 'commit',
     'v1 open must apply the later schema migrations transactionally.'
   );
 
@@ -238,7 +245,7 @@ export async function verifySchemaMigrationIsVersionedAndIdempotent(): Promise<v
   versionTwo.schemaVersion = 2;
   await migrateTangbaoSchema(versionTwo);
   assertCondition(
-    versionTwo.executed.length === SCHEMA_V3_SQL.length + SCHEMA_V4_SQL.length + SCHEMA_V5_SQL.length + SCHEMA_V6_SQL.length + 1 && versionTwo.transactionEvents[0] === 'begin' && versionTwo.transactionEvents[1] === 'commit',
+    versionTwo.executed.length === SCHEMA_V3_SQL.length + SCHEMA_V4_SQL.length + SCHEMA_V5_SQL.length + SCHEMA_V6_SQL.length + SCHEMA_V7_SQL.length + 1 && versionTwo.transactionEvents[0] === 'begin' && versionTwo.transactionEvents[1] === 'commit',
     'v2 open must add attachment/relay metadata and widen the model-kind constraint.'
   );
 
@@ -246,7 +253,7 @@ export async function verifySchemaMigrationIsVersionedAndIdempotent(): Promise<v
   versionFour.schemaVersion = 4;
   await migrateTangbaoSchema(versionFour);
   assertCondition(
-    versionFour.executed.length === (SCHEMA_V4_SQL.length - 1) + SCHEMA_V5_SQL.length + SCHEMA_V6_SQL.length + 1,
+    versionFour.executed.length === (SCHEMA_V4_SQL.length - 1) + SCHEMA_V5_SQL.length + SCHEMA_V6_SQL.length + SCHEMA_V7_SQL.length + 1,
     'v4 open must add durable relay metadata and widen the model-kind constraint.'
   );
 
@@ -254,7 +261,7 @@ export async function verifySchemaMigrationIsVersionedAndIdempotent(): Promise<v
   versionFive.schemaVersion = 5;
   await migrateTangbaoSchema(versionFive);
   assertCondition(
-    versionFive.executed.length === (SCHEMA_V4_SQL.length - 1) + (SCHEMA_V5_SQL.length - 3) + SCHEMA_V6_SQL.length + 1 &&
+    versionFive.executed.length === (SCHEMA_V4_SQL.length - 1) + (SCHEMA_V5_SQL.length - 3) + SCHEMA_V6_SQL.length + SCHEMA_V7_SQL.length + 1 &&
       versionFive.executed.indexOf(SCHEMA_V6_SQL[4]) < versionFive.executed.indexOf(SCHEMA_V6_SQL[6]) &&
       versionFive.executed.indexOf(SCHEMA_V6_SQL[5]) < versionFive.executed.indexOf(SCHEMA_V6_SQL[7]),
     'v5 must copy session/message rows before removing the legacy constraint tables.'

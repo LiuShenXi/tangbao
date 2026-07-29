@@ -38,6 +38,8 @@ export interface ChatRepositoryPort {
   listAttachments(messageId: string): Promise<Array<Attachment>>;
   /** Source records remain separate from message text and are loaded by message identity. */
   listSearchSources(messageIds: Array<string>): Promise<Array<SearchSource>>;
+  /** Safe tool progress is projected by assistant message for live and reopened timelines. */
+  listToolActivities(messageIds: Array<string>): Promise<Array<ToolActivity>>;
   saveAttachments(attachments: Array<Attachment>): Promise<void>;
   saveSearchSources(sources: Array<SearchSource>): Promise<void>;
   saveToolActivities(activities: Array<ToolActivity>): Promise<void>;
@@ -85,6 +87,8 @@ export interface ChatRepositoryPort {
   /** Saves current-turn upload identities before the idempotent job create call. */
   setRelayUploadIds(assistantMessageId: string, clientTurnId: string, uploadIds: Array<string>): Promise<void>;
   bindRelayJob(assistantMessageId: string, clientTurnId: string, job: RelayJobDescriptor): Promise<RelayJobBinding>;
+  /** Persists Stop before a relay job id is available, so cold recovery cannot submit it. */
+  requestRelayCancellation(assistantMessageId: string, clientTurnId: string, requestedAt: number): Promise<RelayJobBinding>;
   listRelayJobBindings(): Promise<Array<RelayJobBinding>>;
   /** Rebuilds only unbound, relay-release submissions for idempotent cold-start retry. */
   listRelaySubmissionCandidates(): Promise<Array<RelaySubmissionCandidate>>;

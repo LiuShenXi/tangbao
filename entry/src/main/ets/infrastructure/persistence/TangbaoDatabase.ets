@@ -27,6 +27,10 @@ const NUMERIC_COLUMNS: Array<string> = [
   'profile_revision',
   'last_applied_seq',
   'acknowledged_at',
+  // v7 records pre-bind cancellation as a SQLite INTEGER. Treating this as
+  // getString() makes a valid 0/1 fail RelayJobBinding validation, which blocks
+  // event application, Stop, and cold-start replay on API-24 devices.
+  'cancel_requested',
   'attempt_count',
   'next_attempt_at',
   // SQLite aliases aggregate expressions by the user-selected name. Keep the

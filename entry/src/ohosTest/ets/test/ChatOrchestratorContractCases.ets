@@ -41,6 +41,7 @@ class TestClock implements ChatClock {
     this.value += 1;
     return this.value;
   }
+
 }
 
 class TestIds implements ChatIdGenerator {
@@ -111,6 +112,33 @@ class FakeNetwork implements RelayChatPort {
   failCreate = false;
   createFailure: RelayOperationFailure | undefined = undefined;
   failAcknowledgement = false;
+  cancelCount = 0;
+  private createGate: Promise<void> = Promise.resolve();
+  private releaseCreate: (() => void) | undefined = undefined;
+  private cancelGate: Promise<void> = Promise.resolve();
+  private releaseCancel: (() => void) | undefined = undefined;
+
+  blockCreate(): void {
+    this.createGate = new Promise<void>((resolve: () => void): void => { this.releaseCreate = resolve; });
+  }
+
+  unblockCreate(): void {
+    if (this.releaseCreate !== undefined) {
+      this.releaseCreate();
+      this.releaseCreate = undefined;
+    }
+  }
+
+  blockCancel(): void {
+    this.cancelGate = new Promise<void>((resolve: () => void): void => { this.releaseCancel = resolve; });
+  }
+
+  unblockCancel(): void {
+    if (this.releaseCancel !== undefined) {
+      this.releaseCancel();
+      this.releaseCancel = undefined;
+    }
+  }
   readonly acknowledgements: Array<string> = [];
 
   async uploadImage(_image: RequestImageData): Promise<RelayUpload> {
@@ -130,6 +158,7 @@ class FakeNetwork implements RelayChatPort {
       baseUrl: 'https://relay.invalid', selection: { profile: copyProfile(TERRA_MODEL_PROFILE), effort: 'medium' }, history: [],
       currentMessage: current, currentImages: [], assistantMessageId: input.clientTurnId + '-assistant', webSearchEnabled: true
     });
+    await this.createGate;
     return { id: 'job-' + input.clientTurnId, state: 'queued', lastSequence: 0, profileRevision: 1 };
   }
   async getJob(_jobId: string): Promise<RelayJobDescriptor> { return { id: 'job', state: 'queued', lastSequence: 0, profileRevision: 1 }; }
@@ -144,16 +173,21 @@ class FakeNetwork implements RelayChatPort {
       throw new Error('fixture-only acknowledgement failure');
     }
   }
-  async cancel(_jobId: string): Promise<RelayJobDescriptor> { return { id: 'job', state: 'cancelled', lastSequence: this.nextSequence, profileRevision: 1, terminalStatus: 'cancelled' }; }
+  async cancel(_jobId: string): Promise<RelayJobDescriptor> {
+    this.cancelCount += 1;
+    await this.cancelGate;
+    this.cancellation.cancel();
+    return { id: 'job', state: 'cancelled', lastSequence: this.nextSequence, profileRevision: 1, terminalStatus: 'cancelled' };
+  }
 
   emit(event: ResponseStreamEvent): void {
     if (this.observer === undefined) { return; }
-    this.observer.onEvent(relayEventFor(event, this.nextSequence));
+    void this.observer.onEvent(relayEventFor(event, this.nextSequence)).catch((): void => {});
     this.nextSequence += 1;
   }
 
   emitRelay(event: RelayEvent): void {
-    if (this.observer !== undefined) { this.observer.onEvent(event); }
+    if (this.observer !== undefined) { void this.observer.onEvent(event).catch((): void => {}); }
   }
 }
 
@@ -161,6 +195,7 @@ class FakeSettings implements ChatRuntimeSettingsPort {
   readonly saved: Array<ModelSelection> = [];
   private readonly settings: ChatRuntimeSettings;
   failLoad = false;
+  loadCount = 0;
 
   constructor() {
     this.settings = {
@@ -174,6 +209,7 @@ class FakeSettings implements ChatRuntimeSettingsPort {
   }
 
   async load(): Promise<ChatRuntimeSettings> {
+    this.loadCount += 1;
     if (this.failLoad) {
       throw new PreferencesFailure('storage_failure');
     }
@@ -317,6 +353,7 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
   readonly messages: Map<string, Array<ChatMessage>> = new Map<string, Array<ChatMessage>>();
   readonly attachments: Map<string, Array<Attachment>> = new Map<string, Array<Attachment>>();
   readonly sources: Array<SearchSource> = [];
+  readonly activities: Array<ToolActivity> = [];
   readonly relayCandidates: Map<string, RelaySubmissionCandidate> = new Map<string, RelaySubmissionCandidate>();
   readonly acknowledgedRelayJobs: Set<string> = new Set<string>();
   readonly events: Array<string> = [];
@@ -387,6 +424,15 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
     for (let index = 0; index < this.sources.length; index += 1) {
       if (messageIds.indexOf(this.sources[index].messageId) >= 0) {
         result.push(this.sources[index]);
+      }
+    }
+    return result;
+  }
+  async listToolActivities(messageIds: Array<string>): Promise<Array<ToolActivity>> {
+    const result: Array<ToolActivity> = [];
+    for (let index = 0; index < this.activities.length; index += 1) {
+      if (messageIds.indexOf(this.activities[index].messageId) >= 0) {
+        result.push(this.activities[index]);
       }
     }
     return result;
@@ -483,6 +529,14 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
       this.sources.push(sources[index]);
     }
     this.finalizedActivities = activities.slice();
+    for (let index = this.activities.length - 1; index >= 0; index -= 1) {
+      if (this.activities[index].messageId === message.id) {
+        this.activities.splice(index, 1);
+      }
+    }
+    for (let index = 0; index < activities.length; index += 1) {
+      this.activities.push(activities[index]);
+    }
     const existing = this.messages.get(message.sessionId) ?? [];
     const next: Array<ChatMessage> = [];
     for (let index = 0; index < existing.length; index += 1) {
@@ -529,7 +583,7 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
   async createRelayTurn(session: ChatSession, user: ChatMessage, assistant: ChatMessage, attachments: Array<Attachment>, clientTurnId: string, profileRevision: number): Promise<void> {
     await this.createStreamingTurn(session, user, assistant, attachments, clientTurnId);
     this.relayCandidates.set(assistant.id, {
-      binding: { assistantMessageId: assistant.id, clientTurnId: clientTurnId, profileRevision: profileRevision, lastAppliedSequence: 0, state: 'submitting' },
+      binding: { assistantMessageId: assistant.id, clientTurnId: clientTurnId, profileRevision: profileRevision, lastAppliedSequence: 0, state: 'submitting', cancelRequested: false },
       session: session,
       user: user,
       assistant: assistant,
@@ -544,7 +598,7 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
     const restarted = await this.restartAssistantTurn(session, user, assistant, clientTurnId);
     if (restarted) {
       this.relayCandidates.set(assistant.id, {
-        binding: { assistantMessageId: assistant.id, clientTurnId: clientTurnId, profileRevision: profileRevision, lastAppliedSequence: 0, state: 'submitting' },
+        binding: { assistantMessageId: assistant.id, clientTurnId: clientTurnId, profileRevision: profileRevision, lastAppliedSequence: 0, state: 'submitting', cancelRequested: false },
         session: session,
         user: user,
         assistant: assistant,
@@ -558,8 +612,11 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
   }
 
   async bindRelayJob(assistantMessageId: string, clientTurnId: string, job: RelayJobDescriptor): Promise<RelayJobBinding> {
-    const binding: RelayJobBinding = { assistantMessageId: assistantMessageId, clientTurnId: clientTurnId, relayJobId: job.id, profileRevision: job.profileRevision, lastAppliedSequence: 0, state: job.state };
     const candidate = this.relayCandidates.get(assistantMessageId);
+    const binding: RelayJobBinding = {
+      assistantMessageId: assistantMessageId, clientTurnId: clientTurnId, relayJobId: job.id, profileRevision: job.profileRevision,
+      lastAppliedSequence: 0, state: job.state, cancelRequested: candidate?.binding.cancelRequested ?? false
+    };
     if (candidate !== undefined) {
       this.relayCandidates.set(assistantMessageId, {
         binding: binding,
@@ -591,6 +648,27 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
     }
   }
 
+  async requestRelayCancellation(assistantMessageId: string, clientTurnId: string, _requestedAt: number): Promise<RelayJobBinding> {
+    const candidate = this.relayCandidates.get(assistantMessageId);
+    if (candidate === undefined || candidate.binding.clientTurnId !== clientTurnId) {
+      throw new Error('fixture-only relay binding is unavailable');
+    }
+    const binding: RelayJobBinding = {
+      assistantMessageId: candidate.binding.assistantMessageId,
+      clientTurnId: candidate.binding.clientTurnId,
+      relayJobId: candidate.binding.relayJobId,
+      profileRevision: candidate.binding.profileRevision,
+      lastAppliedSequence: candidate.binding.lastAppliedSequence,
+      state: candidate.binding.state,
+      cancelRequested: true
+    };
+    this.relayCandidates.set(assistantMessageId, {
+      binding: binding, session: candidate.session, user: candidate.user, assistant: candidate.assistant,
+      history: candidate.history.slice(), attachments: candidate.attachments.slice(), uploadIds: candidate.uploadIds.slice(), profileKind: candidate.profileKind
+    });
+    return binding;
+  }
+
   async listRelayJobBindings(): Promise<Array<RelayJobBinding>> {
     const bindings: Array<RelayJobBinding> = [];
     for (const candidate of this.relayCandidates.values()) {
@@ -604,7 +682,7 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
   async listRelaySubmissionCandidates(): Promise<Array<RelaySubmissionCandidate>> {
     const candidates: Array<RelaySubmissionCandidate> = [];
     for (const candidate of this.relayCandidates.values()) {
-      if (candidate.binding.relayJobId === undefined && candidate.binding.state === 'submitting') {
+      if (candidate.binding.relayJobId === undefined && candidate.binding.state === 'submitting' && !candidate.binding.cancelRequested) {
         candidates.push(candidate);
       }
     }
@@ -624,6 +702,16 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
     if (event.seq !== current.lastAppliedSequence + 1) {
       return { outcome: 'gap', binding: current, terminal: false };
     }
+    if (event.type === 'tool_activity' && event.activity !== undefined) {
+      this.activities.push({
+        id: event.activity.id,
+        messageId: binding.assistantMessageId,
+        kind: event.activity.kind,
+        displayText: event.activity.displayText,
+        status: event.activity.status,
+        createdAt: event.activity.createdAt
+      });
+    }
     for (const sessionId of this.messages.keys()) {
       const messages = this.messages.get(sessionId) ?? [];
       const next: Array<ChatMessage> = [];
@@ -640,7 +728,12 @@ class FakeRepository implements ChatRepositoryPort, AssistantDraftWriter {
       }
       this.messages.set(sessionId, next);
     }
-    const nextBinding: RelayJobBinding = { assistantMessageId: current.assistantMessageId, clientTurnId: current.clientTurnId, relayJobId: current.relayJobId, profileRevision: current.profileRevision, lastAppliedSequence: event.seq, state: event.type === 'terminal' && event.terminalStatus !== undefined ? event.terminalStatus : current.state };
+    const nextBinding: RelayJobBinding = {
+      assistantMessageId: current.assistantMessageId, clientTurnId: current.clientTurnId, relayJobId: current.relayJobId,
+      profileRevision: current.profileRevision, lastAppliedSequence: event.seq,
+      state: event.type === 'terminal' && event.terminalStatus !== undefined ? event.terminalStatus : current.state,
+      cancelRequested: current.cancelRequested
+    };
     if (candidate !== undefined) {
       this.relayCandidates.set(binding.assistantMessageId, {
         binding: nextBinding,
@@ -671,6 +764,7 @@ interface Fixture {
   scheduler: TestScheduler;
   draft: FakeAttachmentDraft | undefined;
   imageEncoder: FakeAttachmentEncoder | undefined;
+  clock: TestClock;
 }
 
 function fixture(withMedia: boolean = false): Fixture {
@@ -678,6 +772,7 @@ function fixture(withMedia: boolean = false): Fixture {
   const network = new FakeNetwork();
   const settings = new FakeSettings();
   const scheduler = new TestScheduler();
+  const clock = new TestClock();
   const draft = withMedia ? new FakeAttachmentDraft() : undefined;
   const imageEncoder = withMedia ? new FakeAttachmentEncoder() : undefined;
   return {
@@ -688,7 +783,7 @@ function fixture(withMedia: boolean = false): Fixture {
       new DraftCheckpointController(repository, scheduler),
       draft === undefined || imageEncoder === undefined ? undefined : { draft: draft, imageEncoder: imageEncoder },
       new TestIds(),
-      new TestClock(),
+      clock,
       scheduler
     ),
     repository: repository,
@@ -696,7 +791,8 @@ function fixture(withMedia: boolean = false): Fixture {
     settings: settings,
     scheduler: scheduler,
     draft: draft,
-    imageEncoder: imageEncoder
+    imageEncoder: imageEncoder,
+    clock: clock
   };
 }
 
@@ -817,6 +913,7 @@ export async function verifyF3StopCancelsAndFinalizesPartialText(): Promise<void
   await settle();
   value.network.emit({ kind: 'textDelta', delta: 'partial' });
   await settle();
+  value.clock.advance(300);
   assertCondition(await value.orchestrator.stop(), 'An active stream must be stoppable.');
   const snapshot = value.orchestrator.getSnapshot();
   assertCondition(value.network.cancellation.cancelled && snapshot.request.phase === 'cancelled' && snapshot.messages[1].status === 'cancelled' && snapshot.messages[1].text === 'partial', 'Stop must cancel transport and retain the partial answer as cancelled.');
@@ -1316,6 +1413,39 @@ export async function verifyRelaySubmissionReplaysSafeSummaryAndTerminal(): Prom
   assertCondition(assistant.text === '已恢复答案' && assistant.reasoningSummary === '安全摘要' && assistant.status === 'completed', 'Relay events must persist safe text, summary, and terminal state in order.');
 }
 
+export async function verifyRelayToolActivityProjectsLiveAndAfterReopen(): Promise<void> {
+  const value = fixture();
+  assertCondition(await value.orchestrator.send({ text: 'search progress' }), 'A relay turn must start before projecting activity.');
+  await settle();
+  const assistantId = value.orchestrator.getSnapshot().messages[1].id;
+  value.network.emitRelay({ seq: 1, type: 'phase', phase: 'searching' });
+  value.network.emitRelay({
+    seq: 2,
+    type: 'tool_activity',
+    activity: { id: 'activity-start', messageId: assistantId, kind: 'webSearch', status: 'started', displayText: '正在搜索：可信查询', createdAt: 2 }
+  });
+  await settle();
+  const active = value.orchestrator.getSnapshot();
+  assertCondition(
+    active.messageActivities.length === 1 && active.messageActivities[0].displayText === '正在搜索：可信查询' && active.request.phase === 'searching',
+    'The next typed relay activity must update the same active ChatViewState row without page-local event reduction.'
+  );
+  value.network.emitRelay({
+    seq: 3,
+    type: 'tool_activity',
+    activity: { id: 'activity-complete', messageId: assistantId, kind: 'webSearch', status: 'completed', displayText: '网络搜索完成，找到 2 个来源', createdAt: 3 }
+  });
+  value.network.emitRelay({ seq: 4, type: 'terminal', terminalStatus: 'completed' });
+  await settle();
+  const sessionId = value.orchestrator.getSnapshot().session!.id;
+  assertCondition(await value.orchestrator.openSession(sessionId), 'A completed relay session must reopen from persisted records.');
+  const reopened = value.orchestrator.getSnapshot();
+  assertCondition(
+    reopened.messageActivities.length === 2 && reopened.messageActivities[1].status === 'completed',
+    'Reopening must project persisted typed activities for the completed timeline.'
+  );
+}
+
 export async function verifyColdRecoveryResubmitsUnboundRelayTurnWithOriginalIdempotencyKey(): Promise<void> {
   const initial = fixture();
   initial.network.failCreate = true;
@@ -1452,8 +1582,123 @@ export async function verifyColdRecoveryReusesPersistedUploadIds(): Promise<void
   );
 }
 
+export async function verifyNewChatPublishesImmediatelyWithCurrentSelection(): Promise<void> {
+  const value = fixture();
+  await value.orchestrator.send({ text: 'existing chat' });
+  await settle();
+  value.network.emitRelay({ seq: 1, type: 'terminal', terminalStatus: 'completed' });
+  await settle();
+  const loadsBeforeNewChat = value.settings.loadCount;
+  const selectedKind = value.orchestrator.getSnapshot().selection?.profile.kind;
+  const newChat = value.orchestrator.startNewSession();
+  const immediate = value.orchestrator.getSnapshot();
+  assertCondition(
+    immediate.session === undefined && immediate.messages.length === 0 && immediate.request.phase === 'idle' &&
+      immediate.selection?.profile.kind === selectedKind,
+    'New chat must synchronously publish the empty state while retaining the ready in-memory selection.'
+  );
+  await newChat;
+  assertCondition(value.settings.loadCount === loadsBeforeNewChat, 'Header new chat must not wait for Relay profile/auth settings work when selection is ready.');
+}
+
+export async function verifyNewChatKeepsItsEmptyStateWhenBootstrapConfigurationFails(): Promise<void> {
+  const value = fixture();
+  value.settings.failLoad = true;
+  let rejected = false;
+  try {
+    await value.orchestrator.startNewSession();
+  } catch (_) {
+    rejected = true;
+  }
+  const snapshot = value.orchestrator.getSnapshot();
+  assertCondition(
+    !rejected && snapshot.session === undefined && snapshot.messages.length === 0 && snapshot.request.phase === 'idle' &&
+      snapshot.selection === undefined,
+    'A bootstrap configuration failure must leave the completed empty New Chat state intact and must not reject into page-level generic request copy.'
+  );
+}
+
+export async function verifySendAndStopBothPublishImmediately(): Promise<void> {
+  const value = fixture();
+  const firstSend = value.orchestrator.send({ text: 'tap once' });
+  assertCondition(value.orchestrator.getSnapshot().request.phase === 'preparing', 'The same UI turn as Send must publish the existing Stop state.');
+  assertCondition(!(await value.orchestrator.send({ text: 'tap twice' })), 'A rapid second Send must be ignored before it can create a duplicate turn.');
+  await firstSend;
+  await settle();
+  assertCondition(value.network.jobs.length === 1, 'Rapid send taps must create exactly one idempotent relay job.');
+  assertCondition(await value.orchestrator.stop(), 'The visible Stop action may be tapped immediately.');
+  const stopped = value.orchestrator.getSnapshot();
+  assertCondition(
+    stopped.request.phase === 'cancelled' && stopped.messages[1].status === 'cancelled',
+    'The first Stop tap must immediately finalize the local turn instead of waiting for a later transport timeout.'
+  );
+  await settle();
+  assertCondition(value.network.cancelCount === 1, 'The terminal local Stop path must still request relay cancellation in the background.');
+}
+
+export async function verifyPreflightStopRestoresTheComposerImmediately(): Promise<void> {
+  const value = fixture();
+  const firstSend = value.orchestrator.send({ text: 'cancel before preflight' });
+  assertCondition(await value.orchestrator.stop(), 'The first Stop tap must be accepted while the immediate Stop surface is still in preflight.');
+  assertCondition(value.orchestrator.getSnapshot().request.phase === 'idle', 'Preflight Stop must return the composer to Send immediately rather than leaving an inert Stop control.');
+  await firstSend;
+  await settle();
+  assertCondition(value.network.jobs.length === 0, 'A cancelled preflight must not create a relay job after queued settings work resumes.');
+}
+
+export async function verifyEarlyStopPersistsIntentAndColdRecoveryDoesNotResubmit(): Promise<void> {
+  const value = fixture();
+  value.network.blockCreate();
+  assertCondition(await value.orchestrator.send({ text: 'cancel before bind' }), 'A relay turn must durably persist before its job response can be delayed.');
+  await settle();
+  assertCondition(value.network.jobs.length === 1 && value.network.replayCount === 0, 'The fixture must hold before a relay job id is bound.');
+  assertCondition(await value.orchestrator.stop(), 'The first Stop tap must be accepted before binding.');
+  const cancelledBinding = (await value.repository.listRelayJobBindings())[0];
+  assertCondition(
+    cancelledBinding.relayJobId === undefined && cancelledBinding.cancelRequested &&
+      value.orchestrator.getSnapshot().request.phase === 'cancelled',
+    'Pre-bind Stop must durably record cancellation intent and locally finish the placeholder.'
+  );
+  const recoveryNetwork = new FakeNetwork();
+  const recoveryScheduler = new TestScheduler();
+  const recovered = new ChatOrchestrator(value.repository, recoveryNetwork, value.settings,
+    new DraftCheckpointController(value.repository, recoveryScheduler), undefined, new TestIds(), new TestClock(), recoveryScheduler);
+  await recovered.recoverRelayJobs();
+  await settle();
+  assertCondition(recoveryNetwork.jobs.length === 0, 'Cold recovery must not resubmit an unbound turn with persisted cancellation intent.');
+  value.network.unblockCreate();
+  await settle();
+  assertCondition(value.network.cancelCount === 1 && value.network.replayCount === 0, 'A create already in flight may only be cancelled after binding; it must never start replay.');
+}
+
+export async function verifyStopDoesNotWaitForRelayCancellation(): Promise<void> {
+  const value = fixture();
+  assertCondition(await value.orchestrator.send({ text: 'cancel without network wait' }), 'A relay turn must start before cancellation timing is tested.');
+  await settle();
+  value.network.blockCancel();
+  let stopResolved = false;
+  const stop = value.orchestrator.stop().then((): void => { stopResolved = true; });
+  await settle();
+  const snapshot = value.orchestrator.getSnapshot();
+  assertCondition(
+    stopResolved && snapshot.request.phase === 'cancelled' && snapshot.messages[1].status === 'cancelled',
+    'Stop must finish the local turn before a delayed relay cancellation response resolves.'
+  );
+  value.network.unblockCancel();
+  await stop;
+  await settle();
+  assertCondition(value.network.cancelCount === 1, 'The delayed relay cancellation must continue after the local terminal state is committed.');
+}
+
 export const CHAT_ORCHESTRATOR_CONTRACT_CASES: Array<ChatOrchestratorContractCase> = [
+  { name: 'publishes a new chat immediately without profile refresh', verify: verifyNewChatPublishesImmediatelyWithCurrentSelection },
+  { name: 'keeps a completed new chat empty when bootstrap configuration fails', verify: verifyNewChatKeepsItsEmptyStateWhenBootstrapConfigurationFails },
+  { name: 'publishes Send-to-Stop and first-tap Stop-to-terminal immediately', verify: verifySendAndStopBothPublishImmediately },
+  { name: 'restores Send immediately when Stop cancels a preflight request', verify: verifyPreflightStopRestoresTheComposerImmediately },
+  { name: 'persists pre-bind Stop intent and excludes it from cold recovery submission', verify: verifyEarlyStopPersistsIntentAndColdRecoveryDoesNotResubmit },
+  { name: 'finishes Stop locally without waiting for relay cancellation', verify: verifyStopDoesNotWaitForRelayCancellation },
   { name: 'submits idempotent relay turns and applies safe replay summaries transactionally', verify: verifyRelaySubmissionReplaysSafeSummaryAndTerminal },
+  { name: 'projects typed relay tool activity live and after session reopen', verify: verifyRelayToolActivityProjectsLiveAndAfterReopen },
   { name: 'recovers unbound relay submissions with their original idempotency key', verify: verifyColdRecoveryResubmitsUnboundRelayTurnWithOriginalIdempotencyKey },
   { name: 'rejects duplicate relay sequences and repairs a replay gap', verify: verifyRelayCursorRejectsDuplicatesAndRepairsGaps },
   { name: 'retains the replay cursor after a local relay-event persistence failure', verify: verifyRelayEventPersistenceFailureRetainsTheDurableReplayCursor },
