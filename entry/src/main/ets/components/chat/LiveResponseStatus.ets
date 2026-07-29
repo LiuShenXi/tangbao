@@ -15,6 +15,8 @@ export struct LiveResponseStatus {
   };
   @Prop systemFontScale: number = 1;
   @Prop reducedMotion: boolean = false;
+  /** The structured thinking card reuses the dots without a competing label. */
+  @Prop showLabel: boolean = true;
   /** State-driven ticks remain reliable when the status lives in a LazyForEach row. */
   @State activeDot: number = 0;
   private timerId: number | undefined = undefined;
@@ -86,19 +88,21 @@ export struct LiveResponseStatus {
   }
 
   build() {
-    if (this.status.length > 0) {
+    if (this.status.length > 0 || !this.showLabel) {
       Row({ space: TangbaoTokens.space.xs }) {
         this.progressDots()
-        Text(this.status)
-          .layoutWeight(1)
-          .fontSize(this.textSize(TangbaoTokens.type.caption))
-          .fontColor(this.palette.textSecondary)
-          .lineHeight(20)
-          .maxFontScale(2)
+        if (this.showLabel) {
+          Text(this.status)
+            .layoutWeight(1)
+            .fontSize(this.textSize(TangbaoTokens.type.caption))
+            .fontColor(this.palette.textSecondary)
+            .lineHeight(20)
+            .maxFontScale(2)
+        }
       }
       .width('100%')
       .constraintSize({ minHeight: 28 })
-      .accessibilityText(this.status)
+      .accessibilityText(this.showLabel ? this.status : '正在处理')
       .alignItems(VerticalAlign.Center)
     }
   }

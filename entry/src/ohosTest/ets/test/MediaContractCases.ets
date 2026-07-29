@@ -337,6 +337,10 @@ export async function verifyNormalizerPreservesAlphaAndRejectsUnsafeInputs(): Pr
 }
 
 export async function verifyNormalizerStopsAtTwoMiBCap(): Promise<void> {
+  assertCondition(
+    MAX_NORMALIZED_IMAGE_BYTES === 2 * 1024 * 1024,
+    'The normalized per-image output cap must remain 2 MiB.'
+  );
   const sizes: Array<number> = [];
   for (let index = 0; index < 24; index += 1) {
     sizes.push(MAX_NORMALIZED_IMAGE_BYTES + 1);

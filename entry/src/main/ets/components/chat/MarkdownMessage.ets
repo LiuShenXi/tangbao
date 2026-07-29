@@ -1,8 +1,14 @@
-import { answerDetails, ChatFailureAction, markdownRenderPlan, canRestartMessage, hasReasoningSummary } from '../../application/chat/ChatUiContracts';
+import {
+  answerDetails,
+  AssistantImageAttachment,
+  ChatFailureAction,
+  markdownRenderPlan,
+  canRestartMessage,
+  ThoughtProgressItem
+} from '../../application/chat/ChatUiContracts';
 import { TangbaoPalette, TangbaoTokens, scaledTextSize } from '../../design/DesignTokens';
 import { ChatMessage } from '../../domain/chat/ChatEntities';
 import { CJMarkdown, MarkdownConfiguration, MarkdownPlugin } from '@cangjie-tpc/markdown_hybrid';
-import { LiveResponseStatus } from './LiveResponseStatus';
 import { ReasoningSummary } from './ReasoningSummary';
 
 /** One answer bubble. The Markdown dependency is intentionally constrained to safe text features. */
@@ -19,9 +25,10 @@ export struct MarkdownMessage {
   @Prop systemFontScale: number = 1;
   @Prop reducedMotion: boolean = false;
   @Prop isActive: boolean = false;
-  @Prop activeStatus: string = '';
-  /** Relay-approved summary only; raw provider reasoning never reaches ArkUI. */
-  @Prop reasoningSummary: string = '';
+  /** A terminal-only, application-projected direct image resource list. */
+  @Prop imageAttachments: Array<AssistantImageAttachment> = [];
+  /** A typed projection assembled in the application layer, never relay/provider payload. */
+  @Prop progressTimeline: Array<ThoughtProgressItem> = [];
   @Prop retryableFailure: boolean = false;
   @Prop failureMessage: string = '';
   @Prop failureAction: ChatFailureAction = 'none';
@@ -96,6 +103,31 @@ export struct MarkdownMessage {
     if (this.message.modelKind === 'sol') return 'gpt-5.6-sol';
     if (this.message.modelKind === 'terra') return 'gpt-5.6-terra';
     return 'grok-4.5';
+  }
+
+  /**
+   * Markdown images stay disabled in CJMarkdown. The only rendered images are
+   * the separately validated attachment projection, so page/social URLs cannot
+   * accidentally become executable remote image content.
+   */
+  @Builder
+  private assistantImages(): void {
+    if (this.imageAttachments.length > 0) {
+      Column({ space: TangbaoTokens.space.xs }) {
+        ForEach(this.imageAttachments, (attachment: AssistantImageAttachment): void => {
+          Image(attachment.url)
+            .width(260)
+            .height(184)
+            .objectFit(ImageFit.Contain)
+            .backgroundColor(this.palette.surfaceMuted)
+            .border({ width: 1, color: this.palette.outline })
+            .borderRadius(TangbaoTokens.radius.chip)
+            .accessibilityText('回答图片：' + attachment.alt)
+        }, (attachment: AssistantImageAttachment): string => attachment.id)
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+    }
   }
 
   @Builder
@@ -206,21 +238,15 @@ export struct MarkdownMessage {
         }
       }
 
-      // Preserve the already-streamed answer above its compact in-progress status.
-      if (this.isActive && this.activeStatus.length > 0) {
-        LiveResponseStatus({
-          status: this.activeStatus,
+      this.assistantImages()
+
+      if (this.progressTimeline.length > 0) {
+        ReasoningSummary({
+          timeline: this.progressTimeline,
+          active: this.isActive,
           palette: this.palette,
           systemFontScale: this.systemFontScale,
           reducedMotion: this.reducedMotion
-        })
-      }
-
-      if (hasReasoningSummary(this.reasoningSummary)) {
-        ReasoningSummary({
-          summary: this.reasoningSummary,
-          palette: this.palette,
-          systemFontScale: this.systemFontScale
         })
       }
 

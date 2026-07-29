@@ -1,6 +1,7 @@
 import {
   accountAuthMessage,
   answerDetails,
+  assistantImageAttachments,
   attachmentsForMessage,
   CHAT_SUGGESTIONS,
   canRestartMessage,
@@ -13,7 +14,6 @@ import {
   drawerSessionSections,
   effortLabel,
   generationStatus,
-  hasReasoningSummary,
   isLiveRequestPhase,
   matchingSessions,
   markdownRenderPlan,
@@ -22,7 +22,9 @@ import {
   safeLinkForOpen,
   searchFallbackNotice,
   shouldAnimateLiveStatus,
+  shouldSurfaceSendRejection,
   sourcesForMessage,
+  thoughtProgressTimeline,
   shouldAutoScroll,
   sortedSessions,
   unreadMessageIncrement
@@ -31,7 +33,7 @@ import { searchSourceDisplayItems, searchSourceSummary } from '../../../main/ets
 import { ChatMessageDataSource } from '../../../main/ets/components/chat/ChatMessageDataSource';
 import { scaledTextSize } from '../../../main/ets/design/DesignTokens';
 import { appError } from '../../../main/ets/domain/common/AppError';
-import { Attachment, ChatMessage, ChatSession, MessageStatus, SearchSource } from '../../../main/ets/domain/chat/ChatEntities';
+import { Attachment, ChatMessage, ChatSession, MessageStatus, SearchSource, ToolActivity } from '../../../main/ets/domain/chat/ChatEntities';
 
 class RecordingDataChangeListener implements DataChangeListener {
   reloads: number = 0;
@@ -88,10 +90,27 @@ export function verifyG1ModelEffortLabelsAndAccessibleStatuses(): void {
   );
 }
 
-export function verifySafeReasoningSummaryAndRelayDeliveryPresentation(): void {
+export function verifyStructuredProgressAndRelayDeliveryPresentation(): void {
+  const started: ToolActivity = {
+    id: 'progress-1', messageId: 'assistant-1', kind: 'webSearch', status: 'started',
+    displayText: '正在搜索：https://provider.example/raw', createdAt: 1
+  };
+  const activeTimeline = thoughtProgressTimeline([started], 'searching', true, false);
   assertCondition(
-    !hasReasoningSummary(undefined) && !hasReasoningSummary('   ') && hasReasoningSummary('已核对用户提供的信息。'),
-    'The summary region must stay absent when the relay has no approved summary and appear only for typed summary text.'
+    activeTimeline.length === 2 && activeTimeline[0].label === '准备与分析' && activeTimeline[1].label === '开始搜索网络' &&
+      activeTimeline[1].label.indexOf('https://') < 0,
+    'Progress must render only typed Chinese stages and reduce arbitrary tool payload text rather than exposing URLs.'
+  );
+  const completed: ToolActivity = {
+    id: 'progress-2', messageId: 'assistant-1', kind: 'webSearch', status: 'completed',
+    displayText: '网络搜索完成，找到 2 个来源', createdAt: 2
+  };
+  const completedTimeline = thoughtProgressTimeline([started, completed], 'idle', false, true);
+  assertCondition(
+    completedTimeline.length === 5 && completedTimeline[1].label === '开始搜索网络' &&
+      completedTimeline[2].label === '网络搜索完成，找到 2 个来源' && completedTimeline[3].label === '整理搜索结果' &&
+      completedTimeline[4].label === '生成回答' && completedTimeline[4].state === 'completed',
+    'A reopened completed row must retain a concise structured search and answer timeline from persisted activity.'
   );
   assertCondition(
     deliveryStatus('thinking', 'connected') === generationStatus('thinking') &&
@@ -113,6 +132,11 @@ export function verifySafeReasoningSummaryAndRelayDeliveryPresentation(): void {
     isLiveRequestPhase('preparing') && isLiveRequestPhase('thinking') && isLiveRequestPhase('searching') && isLiveRequestPhase('streaming') &&
       !isLiveRequestPhase('completed'),
     'Only non-terminal request phases may own the active assistant presentation.'
+  );
+  assertCondition(
+    !shouldSurfaceSendRejection('preparing', undefined) && !shouldSurfaceSendRejection('streaming', undefined) &&
+      shouldSurfaceSendRejection('failed', appError('networkUnavailable', 'fixture', true)),
+    'A rapid duplicate tap while Stop is visible must stay silent, while a typed terminal rejection remains actionable.'
   );
 }
 
@@ -170,6 +194,72 @@ export function verifyG2MarkdownStreamingAndSafetyPlan(): void {
   assertCondition(
     finalPlan.isInputEnded && !finalPlan.incrementalAnalysis && !finalPlan.plainTextWhileStreaming,
     'A completed answer must force one final full Markdown parse.'
+  );
+}
+
+export function verifyG2AssistantImagesUseOnlyTerminalDirectResourceAttachments(): void {
+  const streaming = message(
+    'assistant-images',
+    'streaming',
+    '稍后展示 ![产品图](https://cdn.example.test/assets/product.webp?signature=ok)'
+  );
+  const streamingPlan = markdownRenderPlan(streaming);
+  assertCondition(
+    assistantImageAttachments(streaming).length === 0 && streamingPlan.imageAttachments.length === 0 &&
+      streamingPlan.content.indexOf('![产品图]') < 0 && streamingPlan.content.indexOf('[产品图](https://cdn.example.test/assets/product.webp?signature=ok)') >= 0,
+    'A partial stream must never fetch/render an image; it keeps the explicit Markdown reference as ordinary text until terminal completion.'
+  );
+
+  const completed = message(
+    'assistant-images',
+    'completed',
+    '![产品图](https://cdn.example.test/assets/product.webp?signature=ok)\n' +
+      '![社交帖子](https://instagram.com/p/example)\n' +
+      '![不安全](javascript:alert)'
+  );
+  const attachments = assistantImageAttachments(completed);
+  const plan = markdownRenderPlan(completed);
+  assertCondition(
+    attachments.length === 1 && attachments[0].messageId === 'assistant-images' && attachments[0].alt === '产品图' &&
+      attachments[0].url === 'https://cdn.example.test/assets/product.webp?signature=ok',
+    'Only a completed explicit HTTPS bitmap path may cross the typed assistant-image attachment boundary.'
+  );
+  assertCondition(
+    plan.content.indexOf('![产品图]') < 0 && plan.content.indexOf('![社交帖子]') < 0 &&
+      plan.content.indexOf('[社交帖子](https://instagram.com/p/example)') >= 0 &&
+      plan.content.indexOf('javascript:') < 0,
+    'A social/page URL must degrade to an ordinary source link, while an unsafe scheme is reduced to plain safe text instead of an image.'
+  );
+}
+
+export function verifyG2AssistantImageAttachmentRejectsNonDirectAndRetainsUnrenderedTokens(): void {
+  const completed = message(
+    'assistant-image-validation',
+    'completed',
+    '![http](http://cdn.example.test/a.png) ![localhost](https://localhost/a.png) ![ip](https://127.0.0.1/a.png) ' +
+      '![fragment](https://cdn.example.test/a.png#section) ![data](data:image/png;base64,AAAA) ![file](file:///tmp/a.png) ' +
+      '![one](https://cdn.example.test/one.png) ![one duplicate](https://cdn.example.test/one.png) ' +
+      '![two](https://cdn.example.test/two.jpg) ![three](https://cdn.example.test/three.jpeg) ![four](https://cdn.example.test/four.webp) ' +
+      '![five](https://cdn.example.test/five.png)'
+  );
+  const attachments = assistantImageAttachments(completed);
+  const plan = markdownRenderPlan(completed);
+  assertCondition(
+    attachments.length === 4 && attachments[0].url.indexOf('/one.png') >= 0 && attachments[3].url.indexOf('/four.webp') >= 0,
+    'The attachment boundary must accept at most four unique direct HTTPS PNG/JPEG/WebP resource paths.'
+  );
+  assertCondition(
+    plan.content.indexOf('[http](http://cdn.example.test/a.png)') >= 0 &&
+      plan.content.indexOf('[localhost](https://localhost/a.png)') >= 0 &&
+      plan.content.indexOf('[ip](https://127.0.0.1/a.png)') >= 0 &&
+      plan.content.indexOf('[fragment](https://cdn.example.test/a.png#section)') >= 0 &&
+      plan.content.indexOf('data:image') < 0 && plan.content.indexOf('file:///') < 0,
+    'HTTP, local/literal hosts, fragments, data, and file URLs must never become direct-image attachments.'
+  );
+  assertCondition(
+    plan.content.indexOf('[one duplicate](https://cdn.example.test/one.png)') >= 0 &&
+      plan.content.indexOf('[five](https://cdn.example.test/five.png)') >= 0,
+    'Duplicate and over-limit image tokens must remain visible ordinary links when no distinct rendered attachment owns them.'
   );
 }
 
@@ -382,10 +472,12 @@ export interface ChatUiContractCase {
 export const CHAT_UI_CONTRACT_CASES: Array<ChatUiContractCase> = [
   { name: 'keeps the four suggestions fill-only', verify: verifyG1SuggestionsRemainLocalFillOnly },
   { name: 'maps model effort and safe generation labels', verify: verifyG1ModelEffortLabelsAndAccessibleStatuses },
-  { name: 'presents approved summaries and truthful relay recovery status', verify: verifySafeReasoningSummaryAndRelayDeliveryPresentation },
+  { name: 'presents structured progress and truthful relay recovery status', verify: verifyStructuredProgressAndRelayDeliveryPresentation },
   { name: 'maps typed account failures to fixed safe copy', verify: verifyAccountAuthPresentationUsesFixedSafeCopy },
   { name: 'renders persisted answer labels and usage without raw model ids', verify: verifyG2AnswerDetailsUsePersistedLabelsAndUsage },
   { name: 'plans safe streaming and final Markdown parsing', verify: verifyG2MarkdownStreamingAndSafetyPlan },
+  { name: 'projects only terminal direct image Markdown into typed assistant attachments', verify: verifyG2AssistantImagesUseOnlyTerminalDirectResourceAttachments },
+  { name: 'rejects unsafe assistant image resources and retains unrendered Markdown tokens', verify: verifyG2AssistantImageAttachmentRejectsNonDirectAndRetainsUnrenderedTokens },
   { name: 'updates only the stable last row for 500 messages', verify: verifyG1StableDataSourceUpdatesOnlyLastStreamingRow },
   { name: 'preserves scroll pin behavior and unread badge policy', verify: verifyG1ScrollPinPolicy },
   { name: 'sorts drawer sessions and rejects unsafe links', verify: verifyG3DrawerSortAndSafeLinks },

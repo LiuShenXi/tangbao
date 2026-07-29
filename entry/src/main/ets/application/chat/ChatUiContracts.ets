@@ -1,4 +1,4 @@
-import { Attachment, ChatMessage, ChatSession, SearchSource } from '../../domain/chat/ChatEntities';
+import { Attachment, ChatMessage, ChatSession, SearchSource, ToolActivity } from '../../domain/chat/ChatEntities';
 import { AppError } from '../../domain/common/AppError';
 import { ModelKind, ReasoningEffort } from '../../domain/model/ModelProfile';
 import { RequestPhase } from '../../domain/request/RequestState';
@@ -53,18 +53,132 @@ export interface MarkdownRenderPlan {
   isInputEnded: boolean;
   incrementalAnalysis: boolean;
   plainTextWhileStreaming: boolean;
+  /** Explicit, validated assistant-display resources; never inferred from ordinary links. */
+  imageAttachments: Array<AssistantImageAttachment>;
 }
 
 /**
- * The streaming renderer deliberately receives only presentation-safe Markdown.
- * Media, raw HTML, and LaTex remain plain, non-executable text in the answer.
+ * A terminal assistant answer may opt in to an image with standard Markdown.
+ * This presentation contract deliberately carries only a normalized direct
+ * HTTPS image resource, not a page URL, provider object, byte payload, or
+ * untyped Markdown fragment.
  */
-export function safeMarkdownContent(value: string): string {
-  return value
-    .replace(/!\[[^\]]*\]\([^\n)]*\)/g, '[图片内容未在此显示]')
+export interface AssistantImageAttachment {
+  readonly id: string;
+  readonly messageId: string;
+  readonly alt: string;
+  readonly url: string;
+}
+
+const MAX_ASSISTANT_IMAGE_ATTACHMENTS: number = 4;
+const MAX_ASSISTANT_IMAGE_ALT_LENGTH: number = 160;
+const MARKDOWN_IMAGE_PATTERN: RegExp = /!\[([^\]\n]{0,160})\]\(([^()\s]{1,2048})\)/g;
+
+/**
+ * Markdown image syntax is never handed to the Markdown plugin. A terminal
+ * answer may remove a strictly validated direct-image reference because it is
+ * rendered separately from the typed attachment projection. Every other
+ * Markdown image degrades to an ordinary safe link (or plain text), so a web
+ * page/social post is never treated as a bitmap merely because it was marked
+ * with `![](...)`.
+ */
+export function safeMarkdownContent(value: string, renderedImageAttachments: Array<AssistantImageAttachment> = []): string {
+  const removableUrls = renderedImageAttachments.map((attachment) => attachment.url);
+  MARKDOWN_IMAGE_PATTERN.lastIndex = 0;
+  const withoutImages = value.replace(MARKDOWN_IMAGE_PATTERN, (
+    _match: string,
+    rawAlt: string,
+    rawUrl: string
+  ): string => markdownImageFallback(rawAlt, rawUrl, removableUrls));
+  MARKDOWN_IMAGE_PATTERN.lastIndex = 0;
+  return withoutImages
     .replace(/<[^>\n]*>/g, '')
     .replace(/\$\$[^$]*\$\$/g, '[公式内容未在此显示]')
     .replace(/\$[^$\n]+\$/g, '[公式内容未在此显示]');
+}
+
+/**
+ * Extracts the only assistant image shape the UI may render. It runs only
+ * after a completed answer: a partially streamed Markdown token must remain
+ * text until its terminal reply is stable.
+ *
+ * This is syntactic direct-resource validation. Verifying `Content-Type` or
+ * caching remote bytes requires a relay-owned fetch/cache contract and is not
+ * guessed at the ArkUI boundary.
+ */
+export function assistantImageAttachments(message: ChatMessage): Array<AssistantImageAttachment> {
+  if (message.role !== 'assistant' || message.status !== 'completed') {
+    return [];
+  }
+  const result: Array<AssistantImageAttachment> = [];
+  const seen: Array<string> = [];
+  MARKDOWN_IMAGE_PATTERN.lastIndex = 0;
+  let match = MARKDOWN_IMAGE_PATTERN.exec(message.text);
+  while (match !== null && result.length < MAX_ASSISTANT_IMAGE_ATTACHMENTS) {
+    const url = directImageResource(match[2]);
+    if (url !== undefined && seen.indexOf(url) < 0) {
+      seen.push(url);
+      result.push({
+        id: message.id + '-assistant-image-' + (result.length + 1).toString(),
+        messageId: message.id,
+        alt: imageAlt(match[1]),
+        url: url
+      });
+    }
+    match = MARKDOWN_IMAGE_PATTERN.exec(message.text);
+  }
+  MARKDOWN_IMAGE_PATTERN.lastIndex = 0;
+  return result;
+}
+
+function markdownImageFallback(rawAlt: string, rawUrl: string, removableUrls: Array<string>): string {
+  const direct = directImageResource(rawUrl);
+  if (direct !== undefined) {
+    const removableIndex = removableUrls.indexOf(direct);
+    if (removableIndex >= 0) {
+      // Each attachment removes only its own first Markdown occurrence. A
+      // duplicate or fifth direct token stays a normal link rather than
+      // silently vanishing from the answer.
+      removableUrls.splice(removableIndex, 1);
+      return '';
+    }
+  }
+  const safeLink = normalizeOpenableUrl(rawUrl);
+  if (safeLink.valid) {
+    return '[' + imageAlt(rawAlt) + '](' + safeLink.value + ')';
+  }
+  return '[' + imageAlt(rawAlt) + ']';
+}
+
+/** Returns a normalised direct bitmap resource, never a generic web page. */
+function directImageResource(value: string): string | undefined {
+  const normalized = normalizeOpenableUrl(value);
+  if (!normalized.valid || normalized.value.indexOf('#') >= 0 || normalized.value.substring(0, 8) !== 'https://') {
+    return undefined;
+  }
+  const authorityMatch = /^https:\/\/([^/?#]+)/.exec(normalized.value);
+  if (authorityMatch === null || localOrLiteralHost(authorityMatch[1])) {
+    return undefined;
+  }
+  const queryIndex = normalized.value.indexOf('?');
+  const path = queryIndex < 0 ? normalized.value : normalized.value.substring(0, queryIndex);
+  return /\.(?:png|jpe?g|webp)$/i.test(path) ? normalized.value : undefined;
+}
+
+function localOrLiteralHost(authority: string): boolean {
+  const portIndex = authority.lastIndexOf(':');
+  const host = portIndex > 0 && authority.indexOf(']') < 0 ? authority.substring(0, portIndex) : authority;
+  return host === 'localhost' || host.charAt(0) === '[' || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host);
+}
+
+function imageAlt(value: string): string {
+  const compact = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+  if (compact.length === 0) {
+    return '图片';
+  }
+  return compact.length <= MAX_ASSISTANT_IMAGE_ALT_LENGTH
+    ? compact
+    : compact.substring(0, MAX_ASSISTANT_IMAGE_ALT_LENGTH);
 }
 
 /**
@@ -75,11 +189,13 @@ export function safeMarkdownContent(value: string): string {
  */
 export function markdownRenderPlan(message: ChatMessage): MarkdownRenderPlan {
   const streaming = message.status === 'streaming';
+  const imageAttachments = assistantImageAttachments(message);
   return {
-    content: safeMarkdownContent(message.text),
+    content: safeMarkdownContent(message.text, imageAttachments),
     isInputEnded: !streaming,
     incrementalAnalysis: false,
-    plainTextWhileStreaming: streaming
+    plainTextWhileStreaming: streaming,
+    imageAttachments: imageAttachments
   };
 }
 
@@ -151,6 +267,11 @@ export function isLiveRequestPhase(phase: RequestPhase): boolean {
   return phase === 'preparing' || phase === 'thinking' || phase === 'searching' || phase === 'streaming';
 }
 
+/** A rejected duplicate tap while Stop is already visible is intentionally silent. */
+export function shouldSurfaceSendRejection(phase: RequestPhase, error: AppError | undefined): boolean {
+  return !isLiveRequestPhase(phase) && error !== undefined;
+}
+
 /**
  * Relay delivery health is a separate, typed presentation concern from the
  * model work phase. Pages never infer it from socket/provider details.
@@ -176,6 +297,94 @@ export function hasReasoningSummary(summary: string | undefined): boolean {
 /** Reduced-motion mode keeps the same status information but removes pulsing. */
 export function shouldAnimateLiveStatus(reducedMotion: boolean): boolean {
   return !reducedMotion;
+}
+
+export type ThoughtProgressState = 'active' | 'completed';
+
+/** Render-ready, Chinese-only activity stages. Components do not interpret relay activity text. */
+export interface ThoughtProgressItem {
+  readonly label: string;
+  readonly state: ThoughtProgressState;
+}
+
+/**
+ * Builds the durable progress card from typed request state and persisted tool
+ * records. Arbitrary relay/provider text is deliberately reduced to generic
+ * labels; only the relay's documented bounded query/count forms can surface.
+ */
+export function thoughtProgressTimeline(
+  activities: Array<ToolActivity>,
+  phase: RequestPhase,
+  active: boolean,
+  terminalCompleted: boolean
+): Array<ThoughtProgressItem> {
+  const result: Array<ThoughtProgressItem> = [];
+  const analysing = active && (phase === 'preparing' || phase === 'thinking');
+  result.push({ label: '准备与分析', state: analysing ? 'active' : 'completed' });
+
+  const startedSearch = latestWebSearchActivity(activities, 'started');
+  const completedSearch = latestWebSearchActivity(activities, 'completed');
+  const failedSearch = latestWebSearchActivity(activities, 'failed');
+  if (startedSearch !== undefined || completedSearch !== undefined || failedSearch !== undefined) {
+    // A completed record proves a search started even when an older relay
+    // version persisted only one upserted activity row.
+    const startedLabel = startedSearch === undefined ? '开始搜索网络' : webSearchProgressLabel(startedSearch);
+    result.push({ label: startedLabel, state: completedSearch === undefined && failedSearch === undefined ? 'active' : 'completed' });
+    if (completedSearch !== undefined) {
+      result.push({ label: webSearchProgressLabel(completedSearch), state: 'completed' });
+      const organizing = active && phase === 'searching';
+      result.push({ label: organizing ? '正在整理搜索结果' : '整理搜索结果', state: organizing ? 'active' : 'completed' });
+    } else if (failedSearch !== undefined) {
+      result.push({ label: webSearchProgressLabel(failedSearch), state: 'completed' });
+    }
+  }
+
+  const generating = active && phase === 'streaming';
+  if (generating || terminalCompleted || completedSearch !== undefined) {
+    result.push({ label: generating ? '正在生成回答' : '生成回答', state: generating ? 'active' : 'completed' });
+  }
+  return result;
+}
+
+function latestWebSearchActivity(
+  activities: Array<ToolActivity>,
+  status: 'started' | 'completed' | 'failed'
+): ToolActivity | undefined {
+  let latest: ToolActivity | undefined = undefined;
+  for (let index = 0; index < activities.length; index += 1) {
+    if (activities[index].kind === 'webSearch' && activities[index].status === status) {
+      latest = activities[index];
+    }
+  }
+  return latest;
+}
+
+function webSearchProgressLabel(activity: ToolActivity): string {
+  if (activity.status === 'completed') {
+    const count = /^网络搜索完成，找到 ([1-8]) 个来源$/.exec(activity.displayText);
+    return count === null ? '网络搜索完成' : '网络搜索完成，找到 ' + count[1] + ' 个来源';
+  }
+  const queryPrefix = '正在搜索：';
+  if (activity.status === 'started' && activity.displayText.indexOf(queryPrefix) === 0) {
+    const query = activity.displayText.substring(queryPrefix.length);
+    if (isSafeProgressQuery(query)) {
+      return '正在搜索：' + query;
+    }
+  }
+  return activity.status === 'failed' ? '网络搜索未完成' : '开始搜索网络';
+}
+
+function isSafeProgressQuery(value: string): boolean {
+  if (value.length === 0 || value.length > 160 || /\b(?:https?|ftp):\/\//i.test(value) || /\bwww\./i.test(value)) {
+    return false;
+  }
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 32 || code === 127) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export type AccountAuthMode = 'register' | 'login';
@@ -217,6 +426,17 @@ export function sourcesForMessage(sources: Array<SearchSource>, messageId: strin
   for (let index = 0; index < sources.length; index += 1) {
     if (sources[index].messageId === messageId) {
       result.push(sources[index]);
+    }
+  }
+  return result;
+}
+
+/** Message-id projection keeps the structured progress timeline out of page-local reducers. */
+export function activitiesForMessage(activities: Array<ToolActivity>, messageId: string): Array<ToolActivity> {
+  const result: Array<ToolActivity> = [];
+  for (let index = 0; index < activities.length; index += 1) {
+    if (activities[index].messageId === messageId) {
+      result.push(activities[index]);
     }
   }
   return result;

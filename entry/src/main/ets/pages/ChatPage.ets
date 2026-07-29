@@ -6,7 +6,9 @@ import {
   ChatSuggestion,
   ChatSuggestionKind,
   ChatFailureAction,
+  assistantImageAttachments,
   attachmentsForMessage,
+  activitiesForMessage,
   chatFailureAction,
   chatErrorMessage,
   composerMediaNotice,
@@ -17,7 +19,10 @@ import {
   modelIsAvailable,
   modelEffortLabel,
   searchFallbackNotice,
+  shouldSurfaceSendRejection,
   sourcesForMessage,
+  ThoughtProgressItem,
+  thoughtProgressTimeline,
   shouldAutoScroll,
   sortedSessions,
   unreadMessageIncrement
@@ -31,7 +36,7 @@ import { MarkdownMessage } from '../components/chat/MarkdownMessage';
 import { SessionDrawer } from '../components/chat/SessionDrawer';
 import { SearchSources } from '../components/chat/SearchSources';
 import { AppRoute, LIGHT_PALETTE, scaledTextSize, TangbaoPalette, TangbaoTokens } from '../design/DesignTokens';
-import { Attachment, ChatMessage, ChatSession, NormalizedImage, SearchSource } from '../domain/chat/ChatEntities';
+import { Attachment, ChatMessage, ChatSession, NormalizedImage, SearchSource, ToolActivity } from '../domain/chat/ChatEntities';
 import { ModelKind, ReasoningEffort } from '../domain/model/ModelProfile';
 import { RequestPhase } from '../domain/request/RequestState';
 
@@ -45,6 +50,7 @@ function emptyChatViewState(): ChatViewState {
     request: { phase: 'idle', text: '', sources: [] },
     messageAttachments: [],
     messageSources: [],
+    messageActivities: [],
     availableModelKinds: [],
     contextTruncated: false
   };
@@ -75,6 +81,7 @@ export struct ChatPage {
   @State draftAttachments: Array<NormalizedImage> = [];
   @State messageAttachments: Array<Attachment> = [];
   @State messageSources: Array<SearchSource> = [];
+  @State messageActivities: Array<ToolActivity> = [];
   @State mediaNotice: string = '';
   @State modelEffortMenuVisible: boolean = false;
   private readonly messageDataSource: ChatMessageDataSource = new ChatMessageDataSource();
@@ -279,7 +286,12 @@ export struct ChatPage {
   private applyViewState(next: ChatViewState): void {
     const beforeSessionId = this.currentSessionId;
     const wasGenerating = this.isGenerating();
-    const nextActiveAssistantId = this.findLastAssistantId(next.messages);
+    // Send publishes the existing `preparing`/Stop state before its durable
+    // placeholder is written. Do not attach that short preflight status to an
+    // older completed assistant row.
+    const nextActiveAssistantId = isLiveRequestPhase(next.request.phase)
+      ? this.findStreamingAssistantId(next.messages)
+      : this.findLastAssistantId(next.messages);
     const nextActiveStatus = isLiveRequestPhase(next.request.phase) && nextActiveAssistantId.length > 0
       ? deliveryStatus(next.request.phase, next.request.deliveryState)
       : '';
@@ -293,6 +305,7 @@ export struct ChatPage {
     this.contextTruncated = next.contextTruncated;
     this.messageAttachments = next.messageAttachments;
     this.messageSources = next.messageSources;
+    this.messageActivities = next.messageActivities;
     this.messageCount = next.messages.length;
     this.activeAssistantId = nextActiveAssistantId;
     this.latestFailureRetryable = next.request.error?.retryable ?? false;
@@ -319,6 +332,25 @@ export struct ChatPage {
       }
     }
     return '';
+  }
+
+  private findStreamingAssistantId(messages: Array<ChatMessage>): string {
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index].role === 'assistant' && messages[index].status === 'streaming') {
+        return messages[index].id;
+      }
+    }
+    return '';
+  }
+
+  private progressTimelineFor(message: ChatMessage): Array<ThoughtProgressItem> {
+    const active = this.isGenerating() && message.id === this.activeAssistantId;
+    return thoughtProgressTimeline(
+      activitiesForMessage(this.messageActivities, message.id),
+      active ? this.requestPhase : 'idle',
+      active,
+      message.status === 'completed'
+    );
   }
 
   private scrollToBottom(): void {
@@ -472,7 +504,12 @@ export struct ChatPage {
     if (runtime === undefined) {
       return;
     }
-    this.sessions = sortedSessions(await runtime.listSessions());
+    // The drawer is a best-effort projection. A transient repository refresh
+    // must not turn a completed New Chat visual transition into a generic
+    // "request could not be completed" error.
+    try {
+      this.sessions = sortedSessions(await runtime.listSessions());
+    } catch (_) {}
   }
 
   private async newChat(): Promise<void> {
@@ -480,11 +517,14 @@ export struct ChatPage {
     if (runtime === undefined || this.isGenerating()) {
       return;
     }
-    await runtime.startNewSession();
+    // `startNewSession()` publishes its empty transcript synchronously. Clear
+    // page-owned composer state in the same render turn rather than waiting
+    // for draft disposal or an initial settings bootstrap to settle.
     this.draft = '';
     this.draftAttachments = [];
     this.mediaNotice = '';
     this.unreadMessageCount = 0;
+    await runtime.startNewSession();
     await this.refreshSessions();
   }
 
@@ -577,7 +617,10 @@ export struct ChatPage {
       } else {
         this.userJustSent = false;
         this.draftAttachments = runtime.listDraftAttachments();
-        this.errorMessage = chatErrorMessage(runtime.getSnapshot().request.error);
+        const request = runtime.getSnapshot().request;
+        if (shouldSurfaceSendRejection(request.phase, request.error)) {
+          this.errorMessage = chatErrorMessage(request.error);
+        }
       }
     } catch (_) {
       this.userJustSent = false;
@@ -994,9 +1037,8 @@ export struct ChatPage {
           systemFontScale: this.systemFontScale,
           reducedMotion: this.reducedMotion,
           isActive: this.isGenerating() && message.id === this.activeAssistantId,
-          activeStatus: this.isGenerating() && message.id === this.activeAssistantId ?
-            deliveryStatus(this.requestPhase, this.viewState.request.deliveryState) : '',
-          reasoningSummary: message.reasoningSummary ?? '',
+          imageAttachments: assistantImageAttachments(message),
+          progressTimeline: this.progressTimelineFor(message),
           retryableFailure: message.id === this.activeAssistantId && this.latestFailureRetryable,
           failureMessage: message.id === this.activeAssistantId && this.hasTerminalRequestFailure() ? this.errorMessage : '',
           failureAction: message.id === this.activeAssistantId && this.hasTerminalRequestFailure() ? this.latestFailureAction : 'none',
