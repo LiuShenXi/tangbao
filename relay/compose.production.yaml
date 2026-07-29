@@ -32,6 +32,11 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:${RELAY_API_HOST_PORT:-38180}:8080"
+    extra_hosts:
+      # Production-only: the checked-in trusted hostname resolves to the host
+      # gateway, so this same-host route bypasses Cloudflare but retains HTTPS,
+      # SNI, and the host Nginx stream policy.
+      - "api.monasapi.com:host-gateway"
     volumes:
       - relay-uploads:/var/lib/relay/uploads
 
@@ -43,6 +48,8 @@ services:
       migrate:
         condition: service_completed_successfully
     restart: unless-stopped
+    extra_hosts:
+      - "api.monasapi.com:host-gateway"
     volumes:
       - relay-uploads:/var/lib/relay/uploads
 

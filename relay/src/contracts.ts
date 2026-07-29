@@ -34,6 +34,7 @@ export const safeErrorSchema = z.object({
   code: z.enum([
     'authentication_required', 'profile_not_configured', 'profile_invalid', 'upstream_authentication',
     'upstream_rate_limited', 'upstream_timeout', 'upstream_unavailable', 'upstream_protocol_error',
+    'sse_truncated', 'sse_frame_too_large', 'upstream_transport_error',
     'job_timeout', 'cancelled', 'relay_restarted', 'delivery_expired', 'internal'
   ]),
   retryable: z.boolean()

@@ -79,6 +79,7 @@ Required runtime inputs:
 | `RELAY_MASTER_KEYS` | Comma-separated versioned 32-byte base64 encryption keys, for example `1:<base64>`. The highest version encrypts new data. |
 | `RELAY_SESSION_SECRET` | Separate 32-byte base64 HMAC key for access tokens. |
 | `RELAY_ALLOWED_PROVIDER_HOSTS` | Required exact, comma-separated provider hostname allowlist. |
+| `RELAY_TRUSTED_INTERNAL_PROVIDER_HOSTS` | Optional exact subset of the allowlist, mapped only to the Docker host gateway for an operator-owned same-host HTTPS provider route. |
 | `RELAY_UPLOAD_DIR` | Private persistent volume for encrypted temporary image files. |
 
 `RELAY_JOB_RETENTION_DAYS` is bounded to 1 through 7 and defaults to 7.
@@ -117,8 +118,8 @@ provider body, URL, key, token, or user text.
 | `POST /v1/auth/refresh` | `{refreshToken}` | Rotated session shape. |
 | `DELETE /v1/auth/session` | Bearer session | `204`; local client clears its saved refresh token regardless. |
 | `GET /v1/model-profiles` | — | `{profiles:[safeProfile]}`. |
-| `PUT /v1/model-profiles/{terra|sol}` | `{baseUrl,modelId,displayName,effort,apiKey?}` | `{profile:safeProfile}`. Omitted key retains the encrypted server key; a non-empty key replaces it only after egress validation. |
-| `DELETE /v1/model-profiles/{terra|sol}` | — | `204`; removes profile and encrypted key. |
+| `PUT /v1/model-profiles/{terra|sol|grok}` | `{baseUrl,modelId,displayName,effort,apiKey?}` | `{profile:safeProfile}`. Omitted key retains the encrypted server key; a non-empty key replaces it only after egress validation. |
+| `DELETE /v1/model-profiles/{terra|sol|grok}` | — | `204`; removes profile and encrypted key. |
 | `POST /v1/uploads` | Raw `image/png`, `image/jpeg`, or `image/webp` bytes | `{uploadId,expiresAt}`; expiry is epoch milliseconds. |
 | `POST /v1/jobs` | `{clientTurnId,sessionId,profileKind,history,input,uploadIds}` | Job descriptor directly. Same user + `clientTurnId` returns the original descriptor only when the HMAC-protected payload fingerprint matches. |
 | `GET /v1/jobs/{id}` | — | Job descriptor directly. |
@@ -136,16 +137,18 @@ The only events are:
 
 ```text
 {seq,type:"phase",phase:"preparing"|"reasoning"|"searching"|"generating"}
-{seq,type:"reasoning_summary_delta",delta}
+{seq,type:"reasoning_summary_delta",delta}  // legacy replay compatibility; new workers do not emit it
 {seq,type:"text_delta",delta}
 {seq,type:"tool_activity",kind:"webSearch",status:"started"|"completed"|"failed",displayText}
 {seq,type:"sources",sources:[{title,url}]}
 {seq,type:"terminal",status:"completed"|"failed"|"cancelled",inputTokens?,outputTokens?,totalTokens?,code?,retryable?}
 ```
 
-The worker maps only an explicitly named provider reasoning-summary field. It
-never requests, stores, relays, or logs raw hidden reasoning. A provider with
-no summary emits only phases and answer events.
+The worker never requests, stores, relays, or logs raw hidden reasoning. A
+provider reasoning field is reduced to the `reasoning` phase only; user-visible
+detail comes from bounded normalized tool activities and never from hidden
+chain-of-thought. A provider with no compatible activity emits only phases and
+answer events.
 
 ## Operational controls
 
@@ -179,6 +182,12 @@ no summary emits only phases and answer events.
   vetted address, preserves TLS hostname verification, and refuses redirects.
   Production additionally needs an egress firewall that permits only the
   approved public HTTPS path and no service/private networks.
+- A deployment may designate an exact subset of already-allowlisted,
+  operator-owned provider hosts as trusted internal hosts. Compose maps only
+  those names to the Docker host gateway and egress accepts only one
+  `172.16.0.1` through `172.31.255.1` bridge-gateway address; this is a narrow
+  same-host HTTPS route, never a bypass for arbitrary private/LAN/metadata
+  origins.
 - TLS terminates at a trusted HTTPS reverse proxy. Do not expose the API
   directly to the public internet, mount the upload volume publicly, or enable
   proxy-derived request identity without proxy network controls.

@@ -7,6 +7,7 @@ export type RelayConfig = {
   fingerprintKey: Buffer;
   sessionSecret: Buffer;
   allowedProviderHosts: ReadonlySet<string>;
+  trustedInternalProviderHosts: ReadonlySet<string>;
   uploadDir: string;
   bindAddress: string;
   port: number;
@@ -43,6 +44,14 @@ function base64Key(name: string, value: string): Buffer {
   return decoded;
 }
 
+function optionalHosts(name: string, source: NodeJS.ProcessEnv): Set<string> {
+  const raw = source[name]?.trim();
+  if (raw === undefined || raw.length === 0) return new Set();
+  const hosts = raw.split(',').map((host) => host.trim().toLowerCase());
+  if (hosts.some((host) => !/^[a-z0-9.-]+$/.test(host))) throw new Error(`invalid_${name.toLowerCase()}`);
+  return new Set(hosts);
+}
+
 function parseKeyring(source: NodeJS.ProcessEnv): { keyring: Keyring; active: Buffer } {
   const seen = new Map<number, Buffer>();
   for (const item of required('RELAY_MASTER_KEYS', source).split(',')) {
@@ -65,13 +74,19 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): RelayConfig
   if (hosts.length === 0 || hosts.some((host) => !/^[a-z0-9.-]+$/.test(host))) {
     throw new Error('invalid_relay_allowed_provider_hosts');
   }
+  const allowedProviderHosts = new Set(hosts);
+  const trustedInternalProviderHosts = optionalHosts('RELAY_TRUSTED_INTERNAL_PROVIDER_HOSTS', source);
+  if ([...trustedInternalProviderHosts].some((host) => !allowedProviderHosts.has(host))) {
+    throw new Error('invalid_relay_trusted_internal_provider_hosts');
+  }
   const retentionDays = numberInRange('RELAY_JOB_RETENTION_DAYS', source, 7, 1, 7);
   return {
     databaseUrl: required('DATABASE_URL', source),
     keyring,
     fingerprintKey: active,
     sessionSecret: base64Key('RELAY_SESSION_SECRET', required('RELAY_SESSION_SECRET', source)),
-    allowedProviderHosts: new Set(hosts),
+    allowedProviderHosts,
+    trustedInternalProviderHosts,
     uploadDir: resolve(source.RELAY_UPLOAD_DIR?.trim() || './uploads'),
     bindAddress: source.RELAY_BIND_ADDRESS?.trim() || '127.0.0.1',
     port: numberInRange('RELAY_PORT', source, 8080, 1, 65_535),

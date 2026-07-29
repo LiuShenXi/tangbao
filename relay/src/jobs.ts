@@ -34,6 +34,8 @@ type JobRow = {
   expires_at: Date;
 };
 
+type ClaimedJobRow = JobRow & { queued_to_claimed_ms: number };
+
 type EventRow = {
   seq: number;
   event_type: string;
@@ -54,6 +56,7 @@ export type ClaimedJob = {
   id: string;
   profileKind: ModelKind;
   profileRevision: number;
+  queuedToClaimedMs: number;
   snapshot: JobSnapshot;
 };
 
@@ -182,7 +185,7 @@ export class JobService {
   }
 
   public async claim(workerId: string): Promise<ClaimedJob | undefined> {
-    const result = await this.database.query<JobRow>(
+    const result = await this.database.query<ClaimedJobRow>(
       `WITH candidate AS (
         SELECT id FROM relay_jobs
         WHERE state = 'queued' AND expires_at > now() AND cancel_requested_at IS NULL
@@ -191,12 +194,19 @@ export class JobService {
       UPDATE relay_jobs job SET state = 'running', lease_owner = $1,
         lease_expires_at = now() + ($2::bigint * interval '1 millisecond'), updated_at = now()
       FROM candidate WHERE job.id = candidate.id
-      RETURNING ${jobColumns('job')}`,
+      RETURNING ${jobColumns('job')},
+        (EXTRACT(EPOCH FROM (now() - job.created_at)) * 1000)::integer AS queued_to_claimed_ms`,
       [workerId, this.leaseMs]
     );
     const row = result.rows[0];
     if (row === undefined) return undefined;
-    return { id: row.id, profileKind: row.profile_kind, profileRevision: row.profile_revision, snapshot: this.decryptSnapshot(row) };
+    return {
+      id: row.id,
+      profileKind: row.profile_kind,
+      profileRevision: row.profile_revision,
+      queuedToClaimedMs: row.queued_to_claimed_ms,
+      snapshot: this.decryptSnapshot(row)
+    };
   }
 
   public async markUpstreamStarted(jobId: string, workerId: string): Promise<boolean> {

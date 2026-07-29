@@ -18,6 +18,13 @@ describe('relay configuration and encryption', () => {
     expect(() => loadConfig(environment({ RELAY_SESSION_SECRET: 'short' }))).toThrow('invalid_relay_session_secret');
     expect(() => loadConfig(environment({ RELAY_ALLOWED_PROVIDER_HOSTS: '' }))).toThrow('missing_relay_allowed_provider_hosts');
     expect(() => loadConfig(environment({ RELAY_JOB_RETENTION_DAYS: '8' }))).toThrow('invalid_relay_job_retention_days');
+    expect(() => loadConfig(environment({ RELAY_TRUSTED_INTERNAL_PROVIDER_HOSTS: 'outside.example' }))).toThrow('invalid_relay_trusted_internal_provider_hosts');
+  });
+
+  it('allows only an explicit allowed-host subset for trusted internal routing', () => {
+    expect(loadConfig(environment()).trustedInternalProviderHosts).toEqual(new Set());
+    expect(loadConfig(environment({ RELAY_TRUSTED_INTERNAL_PROVIDER_HOSTS: 'api.example.test' })).trustedInternalProviderHosts)
+      .toEqual(new Set(['api.example.test']));
   });
 
   it('keeps encrypted values decryptable only with their key version', () => {

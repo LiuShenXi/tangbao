@@ -37,6 +37,55 @@ describe('egress policy', () => {
     });
   });
 
+  it('uses an operator-configured internal host mapping only for its exact trusted allowed host', async () => {
+    const policy = new EgressPolicy(
+      new Set(['api.monasapi.com', 'provider.example']),
+      new StubResolver({
+        'api.monasapi.com': [{ address: '104.18.1.1', family: 4 }],
+        'provider.example': [{ address: '93.184.216.34', family: 4 }]
+      }),
+      new Set(['api.monasapi.com']),
+      new StubResolver({ 'api.monasapi.com': [{ address: '172.29.0.1', family: 4 }] })
+    );
+    await expect(policy.vetBaseUrl('https://api.monasapi.com/v1')).resolves.toEqual({
+      baseUrl: 'https://api.monasapi.com/v1', hostname: 'api.monasapi.com', address: { address: '172.29.0.1', family: 4 }
+    });
+    await expect(policy.vetBaseUrl('https://provider.example/v1')).resolves.toEqual({
+      baseUrl: 'https://provider.example/v1', hostname: 'provider.example', address: { address: '93.184.216.34', family: 4 }
+    });
+  });
+
+  it('never treats loopback, metadata, or a non-gateway private address as a trusted same-host route', async () => {
+    const unsafeAddresses: Array<{ address: string; family: 4 | 6 }> = [
+      { address: '127.0.0.1', family: 4 },
+      { address: '169.254.169.254', family: 4 },
+      { address: '172.29.0.2', family: 4 },
+      { address: '192.168.1.1', family: 4 },
+      { address: '::1', family: 6 }
+    ];
+    for (const unsafeAddress of unsafeAddresses) {
+      const policy = new EgressPolicy(
+        new Set(['api.monasapi.com']),
+        new StubResolver({ 'api.monasapi.com': [{ address: '93.184.216.34', family: 4 }] }),
+        new Set(['api.monasapi.com']),
+        new StubResolver({ 'api.monasapi.com': [unsafeAddress] })
+      );
+      await expect(policy.vetBaseUrl('https://api.monasapi.com/v1')).resolves.toMatchObject({
+        address: { address: '93.184.216.34', family: 4 }
+      });
+    }
+  });
+
+  it('rejects a trusted host when neither its host mapping nor regular DNS provides a valid route', async () => {
+    const policy = new EgressPolicy(
+      new Set(['api.monasapi.com']),
+      new StubResolver({ 'api.monasapi.com': [{ address: '10.0.0.1', family: 4 }] }),
+      new Set(['api.monasapi.com']),
+      new StubResolver({ 'api.monasapi.com': [{ address: '169.254.169.254', family: 4 }] })
+    );
+    await expect(policy.vetBaseUrl('https://api.monasapi.com/v1')).rejects.toMatchObject({ code: 'profile_invalid' });
+  });
+
   it('connects through the vetted address when Undici requests all DNS records', async () => {
     const server = createServer((_request, response) => response.writeHead(204).end());
     await new Promise<void>((resolve, reject) => {

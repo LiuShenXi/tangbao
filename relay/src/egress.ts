@@ -1,5 +1,6 @@
 import { isIP } from 'node:net';
 import { Resolver } from 'node:dns/promises';
+import { lookup } from 'node:dns/promises';
 import { Agent, fetch, type Response as UndiciResponse } from 'undici';
 import { RelayHttpError } from './errors.js';
 
@@ -20,13 +21,24 @@ export class SystemDnsResolver implements DnsResolver {
   }
 }
 
+class SystemHostResolver implements DnsResolver {
+  public async resolve(hostname: string): Promise<ResolvedAddress[]> {
+    return (await lookup(hostname, { all: true, verbatim: true }))
+      .flatMap((entry) => entry.family === 4 || entry.family === 6
+        ? [{ address: entry.address, family: entry.family }]
+        : []);
+  }
+}
+
 export type VettedOrigin = { baseUrl: string; hostname: string; address: ResolvedAddress };
 export type EgressResponse = { response: UndiciResponse; close(): Promise<void> };
 
 export class EgressPolicy {
   public constructor(
     private readonly allowedHosts: ReadonlySet<string>,
-    private readonly resolver: DnsResolver = new SystemDnsResolver()
+    private readonly resolver: DnsResolver = new SystemDnsResolver(),
+    private readonly trustedInternalHosts: ReadonlySet<string> = new Set(),
+    private readonly hostResolver: DnsResolver = new SystemHostResolver()
   ) {}
 
   public async vetBaseUrl(value: string): Promise<VettedOrigin> {
@@ -41,6 +53,11 @@ export class EgressPolicy {
     }
     const hostname = url.hostname.toLowerCase();
     if (!this.allowedHosts.has(hostname)) throw new RelayHttpError(400, 'profile_invalid');
+    const internalAddress = await this.resolveTrustedInternalAddress(hostname);
+    if (internalAddress !== undefined) {
+      url.pathname = url.pathname.replace(/\/+$/, '') || '/';
+      return { baseUrl: url.toString().replace(/\/$/, ''), hostname, address: internalAddress };
+    }
     const addresses = await this.resolver.resolve(hostname).catch(() => []);
     const publicAddress = addresses.find((entry) => isPublicAddress(entry.address));
     if (publicAddress === undefined || addresses.some((entry) => !isPublicAddress(entry.address))) {
@@ -48,6 +65,14 @@ export class EgressPolicy {
     }
     url.pathname = url.pathname.replace(/\/+$/, '') || '/';
     return { baseUrl: url.toString().replace(/\/$/, ''), hostname, address: publicAddress };
+  }
+
+  private async resolveTrustedInternalAddress(hostname: string): Promise<ResolvedAddress | undefined> {
+    if (!this.trustedInternalHosts.has(hostname)) return undefined;
+    const addresses = await this.hostResolver.resolve(hostname).catch(() => []);
+    if (addresses.length !== 1) return undefined;
+    const address = addresses[0];
+    return address !== undefined && isTrustedInternalAddress(address.address) ? address : undefined;
   }
 }
 
@@ -148,6 +173,18 @@ export function isPublicAddress(address: string): boolean {
     return true;
   }
   return false;
+}
+
+function isTrustedInternalAddress(address: string): boolean {
+  if (isIP(address) !== 4) return false;
+  const values = address.split('.').map(Number);
+  const [first, second] = values;
+  const fourth = values[3];
+  // Docker's Linux host-gateway mapping is a bridge gateway, normally
+  // 172.16.0.1 through 172.31.255.1. Keep this exception narrower than the
+  // general private-address space so a trusted hostname cannot become a
+  // generic loopback, metadata, or LAN egress route.
+  return values.length === 4 && first === 172 && second !== undefined && second >= 16 && second <= 31 && fourth === 1;
 }
 
 function ipv6Bytes(address: string): Uint8Array | undefined {

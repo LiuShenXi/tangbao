@@ -39,7 +39,7 @@ describePostgres('disposable PostgreSQL relay integration', () => {
     const config: RelayConfig = {
       databaseUrl: databaseUrl!, keyring, fingerprintKey: master, sessionSecret: Buffer.alloc(32, 52),
       allowedProviderHosts: new Set(['provider.example']), uploadDir, bindAddress: '127.0.0.1', port: 0,
-      maxUploadBytes: 1_024 * 1_024, jobMaxMs: 1_000, jobRetentionMs: 7 * 86_400_000,
+      trustedInternalProviderHosts: new Set(), maxUploadBytes: 1_024 * 1_024, jobMaxMs: 1_000, jobRetentionMs: 7 * 86_400_000,
       uploadRetentionMs: 3_600_000, accessTokenTtlSeconds: 900, refreshTokenTtlDays: 30, leaseMs: 500
     };
     sessions = new SessionService(database, config.sessionSecret, config.accessTokenTtlSeconds, config.refreshTokenTtlDays);

@@ -11,7 +11,7 @@ import { EncryptedUploadStore } from './uploads.js';
 const config = loadConfig();
 const database = new PostgresDatabase(config.databaseUrl);
 const logger = new JsonSafeLogger();
-const egress = new UpstreamEgress(new EgressPolicy(config.allowedProviderHosts));
+const egress = new UpstreamEgress(new EgressPolicy(config.allowedProviderHosts, undefined, config.trustedInternalProviderHosts));
 const profiles = new ProfileService(database, config.keyring, egress);
 const sessions = new SessionService(database, config.sessionSecret, config.accessTokenTtlSeconds, config.refreshTokenTtlDays);
 const jobs = new JobService(database, profiles, config.keyring, config.fingerprintKey, config.jobRetentionMs, config.leaseMs, config.jobMaxMs);
