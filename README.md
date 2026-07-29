@@ -7,6 +7,15 @@ release hardening generated and verified with the approved HarmonyOS
 toolchain. The remaining release gate is a locally signed physical-device
 acceptance run with real service credentials.
 
+## Current product capability map
+
+The current product contract, runtime boundaries, and verification gates are
+kept in [docs/PRODUCT_CAPABILITIES.md](docs/PRODUCT_CAPABILITIES.md). The
+source/commit grouping and maintenance plan are in
+[docs/WORKSPACE_PLAN.md](docs/WORKSPACE_PLAN.md). These two documents are the
+top-level map for the relay-backed release; `.trellis/spec/` remains the
+detailed executable implementation contract.
+
 ## Phase B shell and Phase C domain contracts
 
 - `@cangjie-tpc/markdown_hybrid` is pinned to `1.3.6` in `entry/oh-package.json5`.
@@ -140,7 +149,7 @@ acceptance run with real service credentials.
   granted content URI supports `stat` or one-shot copying; partial files are
   deleted and system URIs never enter persistence.
 - Camera output already targets an app-owned destination. Gallery and camera
-  paths then share the same decode, orientation, 2048-pixel edge, 512 KiB output,
+  paths then share the same decode, orientation, 2048-pixel edge, 2 MiB output,
   thumbnail, preview, removal, and request-only Data URL lifecycle.
 - Valid screenshots and PNGs without EXIF continue as unrotated images.
   Documented orientation strings and numeric `1..8` values are normalized, and

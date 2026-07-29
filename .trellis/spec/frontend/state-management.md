@@ -43,6 +43,9 @@ restartAssistant(id: string, input?: ChatSelectionInput): Promise<boolean>
 - Terminal handling is a persistence gate: stop accepting events, flush the checkpoint, build the terminal assistant, await `finalizeAssistant()`, then release `activeRun` and publish idle controls. A session reload or next send during that interval returns `false`.
 - Terminal request actions are not dispatched before that persistence gate settles. If finalization fails, recover the flushed row as `interrupted` and publish typed `storageFailure` state with the visible answer instead of publishing a memory-only completed row.
 - `send` atomically creates the user message and streaming assistant placeholder before network work. It selects completed text history only, retains at most 12 turns, and flags `contextTruncated` when older completed turns were omitted.
+- `startNewSession()` first publishes an empty transcript from the current in-memory selection and only then may queue bootstrap configuration work. `ChatPage.newChat()` clears its own draft text/previews in that same turn, so no old composer content survives the visible session switch. Draft disposal, missing bootstrap configuration, and the optional drawer refresh are best-effort follow-up work: their failure leaves the empty state intact and must not reach the page's generic request-error copy.
+- The visible composer has exactly two action states: `Send` while idle and `Stop` for every live phase. `send()` synchronously publishes the existing typed `preparing` phase before queued settings/RDB/relay work begins, so the same rendered turn changes to Stop. `PendingSend` is internal only; never add a third waiting button or text affordance. A second Send rejected while a live phase already owns Stop is silent, not a generic failure toast.
+- The first `stop()` tap is accepted. It first records durable cancellation intent, then commits the local assistant as `cancelled` before the relay cancel network round trip; the relay cancel continues in the background and cold/foreground recovery retries the same job id if necessary. If no job id exists, recovery excludes the cancelled submission; if `createJob` was already in flight, its eventual binding is cancel-only and never starts a replay.
 - Model selection changes the next request and persists per-model effort; it does not relabel historic messages. Restart/regenerate reuses the assistant row rather than creating a branch.
 - Request state transitions occur through `RequestStateReducer`: `idle -> preparing -> thinking/searching/streaming -> completed|failed|cancelled|interrupted`. A relay `generating` phase dispatches `generationStarted` and must enter `streaming` before the first text delta arrives; UI publishes are coalesced every 50 ms while persistence checkpoints remain application-owned.
 - `AttachmentDraftService` owns one unsent session draft. `finalize(userMessageId)` transfers the same normalized files to the local turn; if `createStreamingTurn` rejects, `restore(finalized)` returns the files to the composer. Current draft images alone are encoded into the request; historic images are never resent.
@@ -58,6 +61,11 @@ restartAssistant(id: string, input?: ChatSelectionInput): Promise<boolean>
 | Condition | Orchestrator result | Page state |
 | --- | --- | --- |
 | second send during active run | `false` | keep existing run/draft unchanged |
+| new chat while idle | synchronously publish the empty session using the current safe selection | clear page-local draft and previews before any deferred settings/bootstrap work |
+| deferred draft/configuration/drawer refresh fails after new chat | resolve the New Chat action with its already-published empty state | keep the empty page; do not render generic request failure copy |
+| first Send render turn | synchronous `preparing` publication | composer icon/label changes directly from Send to Stop, before settings/RDB/relay awaits |
+| first Stop tap, including immediately after Send | durable local cancellation intent and local `cancelled` terminal | Stop-to-terminal does not wait for a relay HTTP response |
+| Stop before relay job id | durable local cancellation intent and local `cancelled` terminal | no job is submitted by cold recovery; an already-created job is cancel-only after binding |
 | stop | terminal `cancelled`, partial text finalized | button returns to send/retry affordance |
 | background/destroy | terminal `interrupted`; late events ignored | safe retry state, no resurrected stream |
 | local turn write fails after finalizing draft | restore finalized images, return `false` | re-list thumbnails and show generic error |
@@ -76,13 +84,17 @@ restartAssistant(id: string, input?: ChatSelectionInput): Promise<boolean>
 ### 5. Good / Base / Bad
 
 - Good: derive `isGenerating()` exclusively from typed request phase and gate all composer/session mutations with it.
+- Good: retain `preparing` as the typed internal live phase but render it through the same Stop control as all other live phases.
 - Good: keep a local `pinnedToBottom` and `unreadMessageCount` because they are visual behavior, while message/sources/request data comes from the snapshot.
 - Base: a detail-sheet visibility flag can be component-local `@State`.
 - Bad: independently writing `requestPhase` in each callback, storing a Data URL in AppStorage, or resending prior attachments because the history contains their message.
+- Bad: wait for settings, local persistence, or Relay create before publishing Stop; map a duplicate Send rejection to a generic error; or resubmit a cancelled unbound relay row on recovery.
 
 ### 6. Tests Required
 
 - `ChatOrchestratorContractCases.ets` must cover start, every model/effort snapshot, coalesced publish/checkpoint, stop, typed retryability, regenerate, double-send rejection, delayed-terminal-persistence gating, failed-terminal-persistence recovery, interruption/late events, and idle session management.
+- It must prove synchronous Send-to-Stop publication, first-tap Stop-to-terminal publication before a delayed relay cancel, durable pre-bind cancellation, and cold recovery exclusion of a cancelled unbound turn.
+- It must prove a bootstrap configuration failure cannot reject a New Chat action after the empty state is published.
 - Its relay cases must distinguish a retryable create-response loss (retain the idempotency key for cold recovery) from a typed non-retryable create rejection (finalize the placeholder as failed).
 - `ChatUiContractCases.ets` must prove message identity remains stable while an updated final row receives a different render key, a phase-only active-row change receives its own presentation revision, streaming selects plain text, final status selects Markdown, and `last`-row updates do not request auto-scroll. `ChatOrchestratorContractCases.ets` must prove a relay `generating` event reaches `streaming` before a text delta. API-24 emulator acceptance must additionally confirm real assistant text grows before completion without moving the answer's first-line Y position.
 - For media, cover current-draft-only image encoding, a four-image request, retry without file duplication, and draft restore after local persistence failure.

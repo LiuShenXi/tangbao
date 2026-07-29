@@ -100,6 +100,27 @@ create one owner for:
 
 Rendering code may format fields, but it must not redefine the payload contract.
 
+### Mistake 5: Schema Migration Without Read-Boundary Mapping
+
+**Symptom**: a newly added SQLite `INTEGER` column looks valid on disk but a
+typed repository rejects the row on one platform, so an apparently unrelated
+feature such as recovery or Stop silently stops working.
+
+**Cause**: a migration added the column, but the ResultSet adapter still read it
+through its string path. HarmonyOS API-24 RDB requires the numeric reader for
+integer columns, so `0`/`1` no longer reaches the typed validator as a number.
+
+**Prevention**: for every migration, trace the new field all the way through:
+
+```text
+SQL column type -> ResultSet reader classification -> row mapper -> domain type
+-> repository query -> lifecycle/UI behavior -> temporary persistence smoke
+```
+
+Add a regression row for each Boolean-like `0/1` and cursor/revision integer.
+Do not treat a schema version bump as complete until the device ResultSet path
+has exercised the new column.
+
 ---
 
 ## Checklist for Cross-Layer Features
@@ -120,6 +141,8 @@ After implementation:
       casting payload fields locally
 - [ ] Checked that derived state points back to the source event identifier
       (`seq`, `id`, `version`) instead of inventing a second cursor
+- [ ] For each new persistence column, checked the native reader type and a
+      full row-mapper/recovery round trip
 
 ---
 

@@ -30,7 +30,7 @@ interface Attachment {
 
 ## 3. Contracts
 
-- Maximum draft/request attachments is four. `NORMALIZED_MAX_EDGE` is 2048, `THUMBNAIL_MAX_EDGE` is 288, and `MAX_NORMALIZED_IMAGE_BYTES` is 512 KiB. The lower cap keeps Base64 JSON below the current provider/proxy upload failure boundary observed as NetworkKit `2300052` on nova 14.
+- Maximum draft/request attachments is four. `NORMALIZED_MAX_EDGE` is 2048, `THUMBNAIL_MAX_EDGE` is 288, and `MAX_NORMALIZED_IMAGE_BYTES` is 2 MiB. The client uploads a normalized image to the relay as binary, while the worker creates the bounded Base64 representation only for its one upstream request; the 2 MiB per-image cap preserves ordinary photo detail without approaching the relay's 5 MiB upload limit.
 - `AttachmentFileStore` immediately copies a gallery URI into app-owned staging or creates an app-owned camera destination. Follow the official PhotoViewPicker example by trying asynchronous `fileIo.open(uri, READ_ONLY)` first, with bounded retries for grant propagation. On nova 14 the async opener can still report AccessCore `ENOENT` while `openSync` acquires the same descriptor, so retain that descriptor-only compatibility fallback. All byte transfer uses bounded asynchronous `read`/`write` loops and `close`.
 - `ImageNormalizer` decodes staged files as RGBA, applies EXIF orientation, bounds the longest edge, writes JPEG for opaque pixels or PNG for alpha, writes a thumbnail, and releases Image Kit resources. `getImageProperty(ORIENTATION)` is best-effort: valid images without EXIF may raise ImageKit property error `62980123` and continue as unrotated. Accept the eight documented strings (`Top-left` through `Left-bottom`) plus numeric `1..8` compatibility values.
 - Every retained path is a relative `attachments/<sessionId>/<filename>` path accepted by `validateAttachmentRelativePath()`. Attachment metadata is the sole durable representation.
@@ -48,14 +48,14 @@ interface Attachment {
 | Corrupt/oversized/unsafe decode, invalid dimensions, compression exhaustion | `MediaFailure('image_invalid')` | Delete staged and partial files; show safe local copy. |
 | Valid image has no supported EXIF orientation property | orientation is `undefined` | Continue as unrotated; do not return `image_invalid`. |
 | Staging/camera/file write failure | mapped safe media/storage failure | Do not retain an external URI or partial attachment. |
-| Invalid persisted path, wrong MIME, metadata/file-size mismatch, >512 KiB | encoder rejects before request | Do not create Data URL or start network. |
+| Invalid persisted path, wrong MIME, metadata/file-size mismatch, >2 MiB | encoder rejects before request | Do not create Data URL or start network. |
 | Normalized file read ends before persisted `byte_size` | encoder rejects before request | Never encode a zero-filled unread tail. |
 | Draft transaction fails after `finalize` | `AttachmentDraftService.restore()` | Return ownership to the current draft without copying files. |
 | Session deletion cleanup fails | durable `attachment_cleanup` retry | Do not restore deleted records merely because a file remains. |
 
 ## 5. Good / Base / Bad Cases
 
-- **Good:** a rotated opaque gallery JPEG is staged, EXIF-corrected, resized to no more than 2048 px, compressed to no more than 512 KiB, stored with a 288 px thumbnail, then encoded as one request-only `data:image/jpeg;base64,...` value.
+- **Good:** a rotated opaque gallery JPEG is staged, EXIF-corrected, resized to no more than 2048 px, compressed to no more than 2 MiB, stored with a 288 px thumbnail, then encoded as one request-only `data:image/jpeg;base64,...` value.
 - **Base:** an image with alpha remains a bounded PNG; a text-only send calls the encoder with an empty array and has no media state.
 - **Bad:** persist `dataUrl` on `Attachment` or in RDB so it can be reused for regenerate. This multiplies sensitive payload lifetime and database size.
 - **Bad:** pass `file://`, picker URI, `C:\...`, `../...`, or a path containing backslashes to a file adapter.
@@ -67,7 +67,7 @@ interface Attachment {
 Update `entry/src/ohosTest/ets/test/MediaContractCases.ets` for media behavior. Assertions must cover:
 
 - remaining capacity, gallery/camera cancellation, asynchronous picker-URI staging with bounded short-read/short-write completion, system picker failure mapping, and fifth-image prevention;
-- missing-EXIF native ImageKit decode, documented orientation strings and numeric values, EXIF 5/7 transforms, edge limits, JPEG retries, alpha PNG, metadata, and 512 KiB cap;
+- missing-EXIF native ImageKit decode, documented orientation strings and numeric values, EXIF 5/7 transforms, edge limits, JPEG retries, alpha PNG, metadata, and 2 MiB cap;
 - normalized request-file short reads concatenate exactly and reject early EOF before Base64;
 - staged/primary/thumbnail cleanup on partial normalization failure and codec resource release;
 - draft remove/discard/finalize/restore behavior; and
