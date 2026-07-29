@@ -15,16 +15,32 @@ export struct LiveResponseStatus {
   };
   @Prop systemFontScale: number = 1;
   @Prop reducedMotion: boolean = false;
-  @State pulse: number = 0;
+  /** State-driven ticks remain reliable when the status lives in a LazyForEach row. */
+  @State activeDot: number = 0;
+  private timerId: number | undefined = undefined;
 
   aboutToAppear(): void {
-    if (shouldAnimateLiveStatus(this.reducedMotion)) {
-      this.pulse = 1;
+    if (shouldAnimateLiveStatus(this.reducedMotion) && this.timerId === undefined) {
+      this.timerId = setInterval((): void => {
+        this.activeDot = (this.activeDot + 1) % 3;
+      }, 220);
+    }
+  }
+
+  aboutToDisappear(): void {
+    if (this.timerId !== undefined) {
+      clearInterval(this.timerId);
+      this.timerId = undefined;
     }
   }
 
   private textSize(baseSize: number): number {
     return scaledTextSize(baseSize, 1);
+  }
+
+  private dotEmphasis(index: number): number {
+    const distance = (this.activeDot - index + 3) % 3;
+    return distance === 0 ? 1 : distance === 1 ? 0.56 : 0.28;
   }
 
   @Builder
@@ -37,20 +53,17 @@ export struct LiveResponseStatus {
   }
 
   @Builder
-  private animatedDot(color: string, delay: number): void {
+  private animatedDot(color: string, index: number): void {
     Row()
       .width(6)
       .height(6)
       .backgroundColor(color)
       .borderRadius(TangbaoTokens.radius.pill)
-      .opacity(0.34 + this.pulse * 0.66)
-      .scale({ x: 0.78 + this.pulse * 0.22, y: 0.78 + this.pulse * 0.22 })
+      .opacity(this.dotEmphasis(index))
+      .scale({ x: 0.76 + this.dotEmphasis(index) * 0.24, y: 0.76 + this.dotEmphasis(index) * 0.24 })
       .animation({
-        duration: 720,
-        delay: delay,
-        curve: Curve.EaseInOut,
-        iterations: -1,
-        playMode: PlayMode.Alternate
+        duration: 180,
+        curve: Curve.EaseInOut
       })
   }
 
@@ -59,8 +72,8 @@ export struct LiveResponseStatus {
     Row({ space: 3 }) {
       if (shouldAnimateLiveStatus(this.reducedMotion)) {
         this.animatedDot(this.palette.primary, 0)
-        this.animatedDot(this.palette.ribbon, 160)
-        this.animatedDot(this.palette.primarySoft, 320)
+        this.animatedDot(this.palette.ribbon, 1)
+        this.animatedDot(this.palette.primarySoft, 2)
       } else {
         this.staticDot(this.palette.primary)
         this.staticDot(this.palette.ribbon)

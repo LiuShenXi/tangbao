@@ -1306,8 +1306,11 @@ export async function verifyRelaySubmissionReplaysSafeSummaryAndTerminal(): Prom
   assertCondition(value.network.jobs.length === 1 && value.network.jobs[0].clientTurnId.length > 0, 'Relay submission must use one durable idempotency key.');
   value.network.emitRelay({ seq: 1, type: 'phase', phase: 'reasoning' });
   value.network.emitRelay({ seq: 2, type: 'reasoning_summary_delta', reasoningSummaryDelta: '安全摘要' });
-  value.network.emitRelay({ seq: 3, type: 'text_delta', textDelta: '已恢复答案' });
-  value.network.emitRelay({ seq: 4, type: 'terminal', terminalStatus: 'completed' });
+  value.network.emitRelay({ seq: 3, type: 'phase', phase: 'generating' });
+  await settle();
+  assertCondition(value.orchestrator.getSnapshot().request.phase === 'streaming', 'A relay generating phase must reach the visible generating state before text arrives.');
+  value.network.emitRelay({ seq: 4, type: 'text_delta', textDelta: '已恢复答案' });
+  value.network.emitRelay({ seq: 5, type: 'terminal', terminalStatus: 'completed' });
   await settle();
   const assistant = value.orchestrator.getSnapshot().messages[1];
   assertCondition(assistant.text === '已恢复答案' && assistant.reasoningSummary === '安全摘要' && assistant.status === 'completed', 'Relay events must persist safe text, summary, and terminal state in order.');

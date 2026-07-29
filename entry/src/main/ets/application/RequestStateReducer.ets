@@ -15,6 +15,8 @@ export function reduceRequestState(state: RequestState, action: RequestAction): 
         : state;
     case 'reasoningStarted':
       return action.requestId !== undefined && isActiveRequest(state, action.requestId) ? withPhase(state, 'thinking') : state;
+    case 'generationStarted':
+      return action.requestId !== undefined && isActiveRequest(state, action.requestId) ? withPhase(state, 'streaming') : state;
     case 'textDelta':
       return action.requestId !== undefined && action.delta !== undefined && isActiveRequest(state, action.requestId)
         ? {

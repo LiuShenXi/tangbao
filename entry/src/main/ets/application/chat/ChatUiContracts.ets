@@ -146,6 +146,11 @@ export function generationStatus(phase: RequestPhase): string {
   return '';
 }
 
+/** Only these phases own the live assistant presentation and its stop control. */
+export function isLiveRequestPhase(phase: RequestPhase): boolean {
+  return phase === 'preparing' || phase === 'thinking' || phase === 'searching' || phase === 'streaming';
+}
+
 /**
  * Relay delivery health is a separate, typed presentation concern from the
  * model work phase. Pages never infer it from socket/provider details.

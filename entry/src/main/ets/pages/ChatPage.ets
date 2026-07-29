@@ -13,6 +13,7 @@ import {
   deliveryStatus,
   displayModel,
   effortLabel,
+  isLiveRequestPhase,
   modelIsAvailable,
   modelEffortLabel,
   searchFallbackNotice,
@@ -116,8 +117,7 @@ export struct ChatPage {
   }
 
   private isGenerating(): boolean {
-    return this.requestPhase === 'preparing' || this.requestPhase === 'thinking' ||
-      this.requestPhase === 'searching' || this.requestPhase === 'streaming';
+    return isLiveRequestPhase(this.requestPhase);
   }
 
   private hasTerminalRequestFailure(): boolean {
@@ -279,7 +279,11 @@ export struct ChatPage {
   private applyViewState(next: ChatViewState): void {
     const beforeSessionId = this.currentSessionId;
     const wasGenerating = this.isGenerating();
-    const change = this.messageDataSource.sync(next.messages);
+    const nextActiveAssistantId = this.findLastAssistantId(next.messages);
+    const nextActiveStatus = isLiveRequestPhase(next.request.phase) && nextActiveAssistantId.length > 0
+      ? deliveryStatus(next.request.phase, next.request.deliveryState)
+      : '';
+    const change = this.messageDataSource.sync(next.messages, nextActiveAssistantId, nextActiveStatus);
     this.viewState = next;
     this.currentSessionId = next.session?.id ?? '';
     this.selectedModel = next.selection?.profile.kind ?? this.selectedModel;
@@ -290,7 +294,7 @@ export struct ChatPage {
     this.messageAttachments = next.messageAttachments;
     this.messageSources = next.messageSources;
     this.messageCount = next.messages.length;
-    this.activeAssistantId = this.findLastAssistantId(next.messages);
+    this.activeAssistantId = nextActiveAssistantId;
     this.latestFailureRetryable = next.request.error?.retryable ?? false;
     this.latestFailureAction = chatFailureAction(next.request.error);
     this.errorMessage = next.request.phase === 'failed' || next.request.phase === 'interrupted' ?

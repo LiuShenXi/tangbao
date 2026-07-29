@@ -91,6 +91,8 @@ export function verifyRequestReducerTransitionsAndIdempotence(): void {
   assertCondition(state.phase === 'preparing', 'Start must enter preparing.');
   state = reduceRequestState(state, { kind: 'reasoningStarted', requestId: 'r1' });
   assertCondition(state.phase === 'thinking', 'Reasoning must enter thinking.');
+  state = reduceRequestState(state, { kind: 'generationStarted', requestId: 'r1' });
+  assertCondition(state.phase === 'streaming' && state.text.length === 0, 'Generation must become visible before the first text delta arrives.');
   state = reduceRequestState(state, { kind: 'textDelta', requestId: 'r1', delta: '答' });
   assertCondition(state.phase === 'streaming' && state.text === '答', 'Text must enter streaming and append once.');
   state = reduceRequestState(state, { kind: 'searchStarted', requestId: 'r1' });

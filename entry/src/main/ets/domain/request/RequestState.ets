@@ -29,6 +29,7 @@ export interface RequestState {
 export type RequestActionKind =
   | 'start'
   | 'reasoningStarted'
+  | 'generationStarted'
   | 'textDelta'
   | 'searchStarted'
   | 'searchFallback'

@@ -92,6 +92,7 @@ export type ResponseStreamEventKind =
   | 'started'
   | 'textDelta'
   | 'reasoningStarted'
+  | 'generationStarted'
   | 'searchStarted'
   | 'searchSources'
   | 'usage'

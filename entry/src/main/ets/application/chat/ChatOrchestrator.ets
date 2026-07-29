@@ -835,8 +835,12 @@ export class ChatOrchestrator implements ChatRuntimeLifecyclePort {
   private async applyEvent(run: ActiveRun, event: ResponseStreamEvent): Promise<void> {
     switch (event.kind) {
       case 'started':
+        return;
       case 'reasoningStarted':
         this.dispatch(run, { kind: 'reasoningStarted', requestId: run.id });
+        return;
+      case 'generationStarted':
+        this.dispatch(run, { kind: 'generationStarted', requestId: run.id });
         return;
       case 'textDelta':
         if (event.delta !== undefined) {
@@ -1476,10 +1480,16 @@ function withReasoningSummary(assistant: ChatMessage, delta: string, updatedAt: 
 
 function responseEventForRelay(event: RelayEvent, messageId: string): ResponseStreamEvent {
   if (event.type === 'phase') {
+    if (event.phase === 'preparing') {
+      return { kind: 'started' };
+    }
+    if (event.phase === 'reasoning') {
+      return { kind: 'reasoningStarted' };
+    }
     if (event.phase === 'searching') {
       return { kind: 'searchStarted' };
     }
-    return { kind: 'reasoningStarted' };
+    return { kind: 'generationStarted' };
   }
   if (event.type === 'text_delta') {
     return { kind: 'textDelta', delta: event.textDelta };

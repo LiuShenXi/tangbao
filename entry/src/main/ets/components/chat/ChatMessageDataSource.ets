@@ -9,6 +9,10 @@ import { ChatMessage } from '../../domain/chat/ChatEntities';
 export class ChatMessageDataSource implements IDataSource {
   private messages: Array<ChatMessage> = [];
   private readonly listeners: Array<DataChangeListener> = [];
+  /** Request status is not message content, but it still needs a row rebind. */
+  private activeMessageId: string = '';
+  private activeStatus: string = '';
+  private activePresentationRevision: number = 0;
 
   totalCount(): number {
     return this.messages.length;
@@ -44,16 +48,26 @@ export class ChatMessageDataSource implements IDataSource {
    */
   renderKey(message: ChatMessage): string {
     const summaryLength = message.reasoningSummary === undefined ? 0 : message.reasoningSummary.length;
-    return message.id + ':' + message.status + ':' + message.updatedAt.toString() + ':' + message.text.length.toString() + ':' + summaryLength.toString();
+    const presentationRevision = message.id === this.activeMessageId ? this.activePresentationRevision : 0;
+    return message.id + ':' + message.status + ':' + message.updatedAt.toString() + ':' + message.text.length.toString() + ':' + summaryLength.toString() + ':' + presentationRevision.toString();
   }
 
   snapshot(): Array<ChatMessage> {
     return this.messages.slice();
   }
 
-  sync(nextMessages: Array<ChatMessage>): ChatListChange {
-    const change = listChangeFor(this.messages, nextMessages);
+  sync(nextMessages: Array<ChatMessage>, activeMessageId: string = '', activeStatus: string = ''): ChatListChange {
+    const messageChange = listChangeFor(this.messages, nextMessages);
+    const presentationChanged = this.activeMessageId !== activeMessageId || this.activeStatus !== activeStatus;
     this.messages = nextMessages.slice();
+    this.activeMessageId = activeMessageId;
+    this.activeStatus = activeStatus;
+    if (presentationChanged) {
+      this.activePresentationRevision += 1;
+    }
+    const change: ChatListChange = messageChange.kind === 'none' && presentationChanged && nextMessages.length > 0
+      ? { kind: 'last', index: nextMessages.length - 1 }
+      : messageChange;
     this.notify(change);
     return change;
   }

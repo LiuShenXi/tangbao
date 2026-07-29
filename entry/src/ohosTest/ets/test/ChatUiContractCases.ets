@@ -14,6 +14,7 @@ import {
   effortLabel,
   generationStatus,
   hasReasoningSummary,
+  isLiveRequestPhase,
   matchingSessions,
   markdownRenderPlan,
   modelIsAvailable,
@@ -108,6 +109,11 @@ export function verifySafeReasoningSummaryAndRelayDeliveryPresentation(): void {
     shouldAnimateLiveStatus(false) && !shouldAnimateLiveStatus(true),
     'Live three-dot progress must animate only when reduced motion is disabled and remain static otherwise.'
   );
+  assertCondition(
+    isLiveRequestPhase('preparing') && isLiveRequestPhase('thinking') && isLiveRequestPhase('searching') && isLiveRequestPhase('streaming') &&
+      !isLiveRequestPhase('completed'),
+    'Only non-terminal request phases may own the active assistant presentation.'
+  );
 }
 
 export function verifyAccountAuthPresentationUsesFixedSafeCopy(): void {
@@ -196,6 +202,14 @@ export function verifyG1StableDataSourceUpdatesOnlyLastStreamingRow(): void {
     summaryChange.kind === 'last' && source.stableId(summaryUpdated) === 'message-499' &&
       source.renderKey(updated[499]) !== source.renderKey(summaryUpdated),
     'A safe summary delta with unchanged answer text must still rebind only the stable last streaming row.'
+  );
+  const thinkingChange = source.sync(summaryOnly, 'message-499', '正在思考');
+  const thinkingKey = source.renderKey(summaryUpdated);
+  const searchingChange = source.sync(summaryOnly, 'message-499', '正在搜索网络');
+  const searchingKey = source.renderKey(summaryUpdated);
+  assertCondition(
+    thinkingChange.kind === 'last' && searchingChange.kind === 'last' && thinkingKey !== searchingKey,
+    'A phase-only change must rebind the active row even when text and summary are unchanged.'
   );
 }
 
